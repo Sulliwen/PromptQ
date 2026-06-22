@@ -1,0 +1,879 @@
+#!/usr/bin/env python3
+"""promptq — file d'attente de prompts par session Claude Code.
+
+Permet d'ajouter des prompts dans une file d'attente *depuis un terminal séparé*,
+pendant que l'agent principal travaille. Les prompts ne sont injectés QUE lorsque
+l'agent a réellement terminé sa dernière tâche (hook `Stop`), un par un, en FIFO —
+jamais inséré au milieu d'une phase planifiée par l'agent.
+
+L'outil est GÉNÉRIQUE et CROSS-PROJET : il n'a rien de spécifique à un dépôt. Chaque
+projet garde sa propre file (`<projet>/.claude/queue/`), mais un index global
+(`~/.claude/promptq/projects.json`) recense les projets connus pour qu'UNE seule UI
+(`serve`) gère les sessions de TOUS les projets. Tout projet qui adopte ce `promptq.py`
++ ses hooks s'inscrit tout seul dans l'index dès qu'une session y soumet un prompt.
+
+Pièces :
+  - ce CLI (add / list / rm / clear / sessions / reorder / projects)  ← lancé par l'utilisateur
+  - une UI web locale (`serve`, page `promptq-ui.html`)               ← gestion, tous projets
+  - .claude/hooks/queue-register.py (UserPromptSubmit)                ← enregistre les sessions
+  - .claude/hooks/queue-flush.py    (Stop)                            ← dépile et réinjecte
+
+Stockage :
+  ~/.claude/promptq/projects.json          index GLOBAL des racines de projet connues
+                                           (override : $PROMPTQ_HOME)
+  <projet>/.claude/queue/sessions.json     registre session_id -> {cwd, last_seen, …}
+  <projet>/.claude/queue/q-<session>/      un .txt par prompt en attente (nom = tri FIFO)
+
+Usage :
+  tools/promptq.py add "Refais les vignettes du menu de construction"
+  echo "prompt multi-ligne…" | tools/promptq.py add
+  tools/promptq.py list
+  tools/promptq.py rm 2
+  tools/promptq.py clear
+  tools/promptq.py sessions
+  tools/promptq.py reorder 3 1 2          # nouvel ordre de la file (perm. des indices)
+  tools/promptq.py projects               # liste les projets suivis (add/rm pour gérer l'index)
+  tools/promptq.py serve                  # UI web cross-projet (http://127.0.0.1:8777)
+  # cibler une session précise (id complet ou préfixe non ambigu) :
+  tools/promptq.py add -s 3f2a "…"
+"""
+import os
+import sys
+import json
+import time
+import glob
+import argparse
+
+
+# --------------------------------------------------------------------------- #
+# Emplacements
+# --------------------------------------------------------------------------- #
+def project_dir():
+    """Racine du projet : $CLAUDE_PROJECT_DIR (dans les hooks) sinon parent de tools/."""
+    env = os.environ.get("CLAUDE_PROJECT_DIR")
+    if env:
+        return os.path.realpath(env)
+    return os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+
+def queue_root(root=None):
+    return os.path.join(root or project_dir(), ".claude", "queue")
+
+
+def sessions_file(root=None):
+    return os.path.join(queue_root(root), "sessions.json")
+
+
+# --------------------------------------------------------------------------- #
+# Registre GLOBAL des projets (cross-projet)
+# --------------------------------------------------------------------------- #
+# La file d'attente vit dans chaque projet (`<projet>/.claude/queue/`). Pour qu'une
+# seule UI puisse gérer LES sessions de TOUS les projets, on tient un index global
+# des racines de projet connues. Il est alimenté automatiquement dès qu'un hook
+# `register()`/`set_label()` tourne dans un projet — donc tout projet qui adopte ce
+# `promptq.py` + ses hooks s'y inscrit tout seul.
+def global_root():
+    env = os.environ.get("PROMPTQ_HOME")
+    if env:
+        return os.path.realpath(env)
+    return os.path.join(os.path.expanduser("~"), ".claude", "promptq")
+
+
+def projects_index_file():
+    return os.path.join(global_root(), "projects.json")
+
+
+def load_projects():
+    try:
+        with open(projects_index_file()) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_projects(d):
+    os.makedirs(global_root(), exist_ok=True)
+    tmp = projects_index_file() + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=2)
+    os.replace(tmp, projects_index_file())
+
+
+def touch_project(root):
+    """Inscrit (ou rafraîchit) une racine de projet dans l'index global."""
+    root = os.path.realpath(root)
+    d = load_projects()
+    rec = d.get(root, {})
+    rec["last_seen"] = time.time()
+    d[root] = rec
+    save_projects(d)
+
+
+def forget_project(root):
+    root = os.path.realpath(root)
+    d = load_projects()
+    if root in d:
+        del d[root]
+        save_projects(d)
+        return True
+    return False
+
+
+def known_project_roots():
+    """Projets connus de l'index global qui ont effectivement une file."""
+    return [r for r in load_projects() if os.path.isfile(sessions_file(r))]
+
+
+def project_name(root):
+    return os.path.basename(os.path.normpath(root)) or root
+
+
+# Une session est « active » si elle a soumis un prompt dans cette fenêtre.
+ACTIVE_WINDOW_S = 8 * 3600
+# Au-delà, on purge l'entrée du registre (session jugée close).
+PRUNE_S = 7 * 86400
+
+
+def session_dir(session_id, root=None):
+    return os.path.join(queue_root(root), "q-" + session_id)
+
+
+# --------------------------------------------------------------------------- #
+# Registre des sessions (par projet)
+# --------------------------------------------------------------------------- #
+def load_sessions(root=None):
+    try:
+        with open(sessions_file(root)) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_sessions(d, root=None):
+    # Purge les sessions trop vieilles (closes) ET leur file résiduelle.
+    now = time.time()
+    for sid in [s for s, r in d.items() if now - r.get("last_seen", 0) > PRUNE_S]:
+        for path in list_files(sid, root):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        try:
+            os.rmdir(session_dir(sid, root))
+        except OSError:
+            pass
+        del d[sid]
+    os.makedirs(queue_root(root), exist_ok=True)
+    tmp = sessions_file(root) + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=2)
+    os.replace(tmp, sessions_file(root))
+
+
+def register(session_id, cwd, prompt):
+    """Appelé par le hook UserPromptSubmit : marque la session comme active."""
+    d = load_sessions()
+    rec = d.get(session_id, {})
+    rec["cwd"] = cwd or rec.get("cwd", "")
+    rec["last_seen"] = time.time()
+    if prompt:
+        rec["last_prompt"] = prompt.strip().replace("\n", " ")[:120]
+    d[session_id] = rec
+    save_sessions(d)
+    touch_project(project_dir())  # auto-inscription dans l'index global
+
+
+def set_label(session_id, label, cwd=None):
+    """Donne (ou retire si label vide) un nom lisible à une session."""
+    d = load_sessions()
+    rec = d.get(session_id, {})
+    if cwd:
+        rec.setdefault("cwd", cwd)
+    rec["last_seen"] = time.time()
+    if label:
+        rec["label"] = label
+    else:
+        rec.pop("label", None)
+    d[session_id] = rec
+    save_sessions(d)
+    touch_project(project_dir())  # auto-inscription dans l'index global
+
+
+def delete_session(session_id, root=None):
+    """Retire une session du registre du projet ET supprime sa file.
+
+    N'agit que sur l'index/la file : ça ne ferme pas la session Claude Code
+    elle-même, qui se ré-enregistrera si elle soumet un nouveau prompt.
+    Renvoie True si la session existait dans le registre.
+    """
+    for path in list_files(session_id, root):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    try:
+        os.rmdir(session_dir(session_id, root))
+    except OSError:
+        pass
+    d = load_sessions(root)
+    existed = session_id in d
+    if existed:
+        del d[session_id]
+        save_sessions(d, root)
+    return existed
+
+
+# --------------------------------------------------------------------------- #
+# File d'attente
+# --------------------------------------------------------------------------- #
+def enqueue(session_id, text, root=None):
+    d = session_dir(session_id, root)
+    os.makedirs(d, exist_ok=True)
+    # Nom triable (FIFO) + pid pour l'unicité en cas d'ajouts rapprochés.
+    name = f"{time.time_ns():020d}-{os.getpid()}.txt"
+    path = os.path.join(d, name)
+    with open(path, "w") as f:
+        f.write(text)
+    return path
+
+
+def list_files(session_id, root=None):
+    d = session_dir(session_id, root)
+    if not os.path.isdir(d):
+        return []
+    return sorted(glob.glob(os.path.join(d, "*.txt")))
+
+
+# --------------------------------------------------------------------------- #
+# Historique : TOUS les prompts soumis à la session Claude Code.
+# --------------------------------------------------------------------------- #
+# Source de vérité = le transcript JSONL que Claude Code écrit pour chaque session
+# (`~/.claude/projects/<cwd-échappé>/<session-id>.jsonl`). On y lit les prompts
+# réellement soumis — y compris ceux tapés directement (hors promptq). On retrouve
+# le fichier par glob sur l'id de session (pas de calcul d'échappement de chemin).
+#
+# `promptSource` qualifie chaque message user du transcript :
+#   "typed"  → prompt tapé par l'utilisateur          ← on garde
+#   "queued" → prompt soumis via promptq (file)        ← on garde
+#   "system"/None → injections du harness, caveats…    ← on ignore
+# (les résultats d'outils ont un contenu liste, pas de promptSource → ignorés)
+_REAL_PROMPT_SOURCES = ("typed", "queued")
+
+
+def transcript_path(session_id):
+    hits = glob.glob(os.path.join(os.path.expanduser("~"), ".claude", "projects",
+                                  "*", session_id + ".jsonl"))
+    return hits[0] if hits else None
+
+
+def _msg_text(msg):
+    c = msg.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "\n".join(b["text"] for b in c
+                         if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def _epoch(ts):
+    if not isinstance(ts, str):
+        return None
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _iter_transcript_prompts(session_id):
+    """Génère (timestamp_iso, text) pour chaque vrai prompt soumis à la session."""
+    path = transcript_path(session_id)
+    if not path:
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return
+    for line in lines:
+        # Pré-filtre bon marché : évite de parser les (gros) résultats d'outils.
+        if "typed" not in line and "queued" not in line:
+            continue
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if e.get("type") != "user" or e.get("promptSource") not in _REAL_PROMPT_SOURCES:
+            continue
+        text = _msg_text(e.get("message", {})).strip()
+        if text:
+            yield e.get("timestamp"), text
+
+
+def history_items(session_id, root=None):
+    """Tous les prompts soumis à la session, du plus récent au plus ancien."""
+    out = []
+    for i, (ts, text) in enumerate(_iter_transcript_prompts(session_id)):
+        out.append({"id": str(i), "text": text, "ts": ts, "age": age(_epoch(ts))})
+    out.reverse()
+    return out
+
+
+def history_count(session_id, root=None):
+    return sum(1 for _ in _iter_transcript_prompts(session_id))
+
+
+def pop(session_id, root=None):
+    """Retire et renvoie le plus ancien prompt en attente (None si vide).
+
+    L'historique n'est PLUS consigné ici : il est reconstruit depuis le transcript
+    de la session (cf. `history_items`), qui couvre aussi les prompts hors promptq.
+    """
+    for path in list_files(session_id, root):
+        try:
+            with open(path) as f:
+                text = f.read()
+            os.remove(path)
+            return text
+        except FileNotFoundError:
+            continue  # course avec une autre instance : tente le suivant
+    return None
+
+
+def queue_items(session_id, root=None):
+    """File complète sous forme structurée : [{id, text}] dans l'ordre FIFO.
+
+    `id` est le nom de fichier (identifiant stable) — robuste aux décalages
+    d'index quand l'UI ajoute/retire/réordonne en concurrence du hook de flush.
+    """
+    items = []
+    for path in list_files(session_id, root):
+        try:
+            with open(path) as f:
+                text = f.read()
+        except FileNotFoundError:
+            continue
+        items.append({"id": os.path.basename(path), "text": text})
+    return items
+
+
+def remove_item(session_id, basename, root=None):
+    """Retire un prompt par son id (nom de fichier)."""
+    os.remove(os.path.join(session_dir(session_id, root), os.path.basename(basename)))
+
+
+def edit_item(session_id, basename, text, root=None):
+    """Réécrit le contenu d'un prompt en place (l'ordre est préservé)."""
+    path = os.path.join(session_dir(session_id, root), os.path.basename(basename))
+    if not os.path.isfile(path):
+        raise FileNotFoundError(basename)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def reorder(session_id, ordered_ids, root=None):
+    """Réordonne la file selon `ordered_ids` (liste de noms de fichiers).
+
+    Doit être une permutation EXACTE de la file actuelle. On renomme en deux
+    temps (→ .tmp → nom final) pour éviter toute collision, avec des noms
+    finaux qui (a) trient dans l'ordre voulu et (b) restent < aux futurs ajouts
+    (ceux-ci utilisent `time_ns`, donc postérieurs à `base`).
+    """
+    d = session_dir(session_id, root)
+    ordered_ids = [os.path.basename(x) for x in ordered_ids]
+    current = [os.path.basename(p) for p in list_files(session_id, root)]
+    if sorted(ordered_ids) != sorted(current):
+        raise ValueError("l'ordre fourni n'est pas une permutation de la file actuelle")
+    if not current:
+        return
+    base = time.time_ns()
+    pid = os.getpid()
+    staged = []
+    for i, bn in enumerate(ordered_ids):
+        tmp = os.path.join(d, f".reorder-{i}.tmp")
+        os.rename(os.path.join(d, bn), tmp)
+        staged.append((tmp, i))
+    for tmp, i in staged:
+        os.rename(tmp, os.path.join(d, f"{base + i:020d}-{pid}.txt"))
+
+
+def sessions_payload(root=None):
+    """Vue JSON-able des sessions d'UN projet, triée du plus récent au plus ancien."""
+    d = load_sessions(root)
+    rows = sorted(d.items(), key=lambda sr: sr[1].get("last_seen", 0), reverse=True)
+    out = []
+    for sid, rec in rows:
+        ls = rec.get("last_seen", 0)
+        out.append({
+            "id": sid,
+            "short": short(sid),
+            "label": rec.get("label", ""),
+            "last_prompt": rec.get("last_prompt", ""),
+            "cwd": rec.get("cwd", ""),
+            "age": age(ls),
+            "last_seen": ls,
+            "count": len(list_files(sid, root)),
+            # history_count est volontairement absent : il se lit dans le transcript
+            # (potentiellement gros) et serait trop coûteux à chaque /api/sessions.
+            # L'UI charge l'historique (et son compte) à la demande, au dépliage.
+        })
+    return out
+
+
+def global_sessions_payload():
+    """Toutes les sessions de TOUS les projets connus, chacune taguée `project`.
+
+    Triée du plus récent au plus ancien, tous projets confondus.
+    """
+    out = []
+    for root in known_project_roots():
+        for s in sessions_payload(root):
+            s["project"] = root
+            s["project_name"] = project_name(root)
+            out.append(s)
+    out.sort(key=lambda s: s.get("last_seen", 0), reverse=True)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Résolution de session pour le CLI
+# --------------------------------------------------------------------------- #
+def _fmt_choices(pairs):
+    """pairs = [(sid, rec)] → lignes lisibles pour aider à choisir avec -s."""
+    lines = []
+    for sid, rec in sorted(pairs, key=lambda sr: sr[1].get("last_seen", 0), reverse=True):
+        tag = rec.get("label") or short(sid)
+        lines.append(f"   -s {tag}  (vu il y a {age(rec.get('last_seen'))} — « {rec.get('last_prompt', '?')} »)")
+    return "\n".join(lines)
+
+
+def resolve_session(arg):
+    d = load_sessions()
+    if not d:
+        return None, "Aucune session connue. Lance d'abord un prompt dans la session Claude Code cible."
+    if arg:
+        # 1) label exact (insensible à la casse)
+        labelled = [s for s, r in d.items() if (r.get("label") or "").lower() == arg.lower()]
+        if len(labelled) == 1:
+            return labelled[0], None
+        if len(labelled) > 1:
+            return None, f"Plusieurs sessions portent le label « {arg} » :\n" + _fmt_choices(
+                [(s, d[s]) for s in labelled]
+            )
+        # 2) id (exact ou préfixe)
+        ids = [s for s in d if s == arg or s.startswith(arg)]
+        if len(ids) == 1:
+            return ids[0], None
+        if not ids:
+            return None, f"Aucune session ne correspond à « {arg} » (ni label ni id)."
+        return None, "Préfixe d'id ambigu :\n" + _fmt_choices([(s, d[s]) for s in ids])
+    # Défaut (pas de -s) : on ne devine que s'il n'y a AUCUNE ambiguïté.
+    now = time.time()
+    cwd = os.path.realpath(os.getcwd())
+    active = [(s, r) for s, r in d.items() if now - r.get("last_seen", 0) <= ACTIVE_WINDOW_S]
+    in_cwd = [(s, r) for s, r in active if os.path.realpath(r.get("cwd", "")) == cwd]
+    pool = in_cwd or active or list(d.items())
+    if len(pool) == 1:
+        return pool[0][0], None
+    return None, (
+        "Plusieurs sessions actives — précise laquelle avec -s <label|id> :\n"
+        + _fmt_choices(pool)
+        + "\n   (astuce : dans la session voulue, tape « pq: label <nom> » pour la nommer une fois pour toutes)"
+    )
+
+
+def short(sid):
+    return sid[:8]
+
+
+def age(ts):
+    if not ts:
+        return "?"
+    s = int(time.time() - ts)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}min"
+    if s < 86400:
+        return f"{s // 3600}h"
+    return f"{s // 86400}j"
+
+
+# --------------------------------------------------------------------------- #
+# Commandes CLI
+# --------------------------------------------------------------------------- #
+def cmd_add(args):
+    sid, err = resolve_session(args.session)
+    if err:
+        print("⛔ " + err, file=sys.stderr)
+        return 1
+    text = " ".join(args.text).strip() if args.text else sys.stdin.read().strip()
+    if not text:
+        print("⛔ Prompt vide (passe le texte en argument ou sur stdin).", file=sys.stderr)
+        return 1
+    enqueue(sid, text)
+    n = len(list_files(sid))
+    snippet = text.replace("\n", " ")
+    if len(snippet) > 70:
+        snippet = snippet[:67] + "…"
+    print(f"✅ En file pour la session {short(sid)} (position {n}) : « {snippet} »")
+    print("   Sera injecté quand l'agent aura terminé sa tâche en cours.")
+    return 0
+
+
+def cmd_list(args):
+    sid, err = resolve_session(args.session)
+    if err:
+        print("⛔ " + err, file=sys.stderr)
+        return 1
+    files = list_files(sid)
+    if not files:
+        print(f"(file vide pour la session {short(sid)})")
+        return 0
+    print(f"File d'attente — session {short(sid)} ({len(files)} en attente) :")
+    for i, path in enumerate(files, 1):
+        with open(path) as f:
+            text = f.read()
+        first = text.strip().splitlines()[0] if text.strip() else ""
+        if len(first) > 80:
+            first = first[:77] + "…"
+        extra = "" if text.strip().count("\n") == 0 else f" (+{text.strip().count(chr(10))} lignes)"
+        print(f"  {i}. {first}{extra}")
+    return 0
+
+
+def cmd_rm(args):
+    sid, err = resolve_session(args.session)
+    if err:
+        print("⛔ " + err, file=sys.stderr)
+        return 1
+    files = list_files(sid)
+    if not (1 <= args.index <= len(files)):
+        print(f"⛔ Index hors limites (1..{len(files)}).", file=sys.stderr)
+        return 1
+    os.remove(files[args.index - 1])
+    print(f"🗑️  Retiré l'élément {args.index} de la session {short(sid)}.")
+    return 0
+
+
+def cmd_clear(args):
+    sid, err = resolve_session(args.session)
+    if err:
+        print("⛔ " + err, file=sys.stderr)
+        return 1
+    files = list_files(sid)
+    for path in files:
+        os.remove(path)
+    print(f"🗑️  File vidée pour la session {short(sid)} ({len(files)} retiré).")
+    return 0
+
+
+def cmd_sessions(args):
+    d = load_sessions()
+    if not d:
+        print("Aucune session connue.")
+        return 0
+    default_sid, _ = resolve_session(None)
+    rows = sorted(d.items(), key=lambda sr: sr[1].get("last_seen", 0), reverse=True)
+    print("Sessions Claude Code connues (★ = cible par défaut depuis ce dossier) :")
+    for sid, rec in rows:
+        mark = "★" if sid == default_sid else " "
+        n = len(list_files(sid))
+        qn = f"{n} en file" if n else "file vide"
+        name = f"« {rec['label']} »  " if rec.get("label") else ""
+        print(f" {mark} {name}{short(sid)}  vu il y a {age(rec.get('last_seen'))}  [{qn}]")
+        if rec.get("last_prompt"):
+            print(f"      dernier prompt : « {rec['last_prompt']} »")
+        print(f"      cwd : {rec.get('cwd', '?')}")
+    return 0
+
+
+def _looks_like_id(s):
+    # id de session complet type UUID (l'agent le passe depuis le hook SessionStart) :
+    # on autorise à labelliser même une session pas encore enregistrée.
+    return bool(s) and "-" in s and len(s) >= 16
+
+
+def cmd_label(args):
+    sid, err = resolve_session(args.session)
+    if err:
+        if args.session and _looks_like_id(args.session):
+            sid = args.session  # label par id complet : crée/maj l'entrée
+        else:
+            print("⛔ " + err, file=sys.stderr)
+            return 1
+    set_label(sid, args.name)
+    if args.name:
+        print(f"🏷️  Session {short(sid)} nommée « {args.name} ». Cible-la avec : -s {args.name}")
+    else:
+        print(f"🏷️  Label retiré de la session {short(sid)}.")
+    return 0
+
+
+def cmd_reorder(args):
+    sid, err = resolve_session(args.session)
+    if err:
+        print("⛔ " + err, file=sys.stderr)
+        return 1
+    n = len(list_files(sid))
+    if sorted(args.order) != list(range(1, n + 1)):
+        print(f"⛔ Fournis une permutation des indices 1..{n} (ex. reorder 3 1 2).", file=sys.stderr)
+        return 1
+    current = [os.path.basename(p) for p in list_files(sid)]
+    reorder(sid, [current[i - 1] for i in args.order])
+    print(f"🔀 File réordonnée pour la session {short(sid)}.")
+    return cmd_list(args)
+
+
+def cmd_projects(args):
+    """Liste / inscrit / retire les projets suivis par l'index global cross-projet."""
+    if args.action == "add":
+        root = os.path.realpath(os.path.expanduser(args.path or os.getcwd()))
+        if not os.path.isdir(root):
+            print(f"⛔ Dossier introuvable : {root}", file=sys.stderr)
+            return 1
+        touch_project(root)
+        has_q = os.path.isfile(sessions_file(root))
+        print(f"➕ Projet inscrit : {root}" + ("" if has_q else "  (pas encore de file — sera visible dès qu'une session y soumet un prompt)"))
+        return 0
+    if args.action == "rm":
+        root = os.path.realpath(os.path.expanduser(args.path or os.getcwd()))
+        print(("➖ Projet retiré de l'index : " + root) if forget_project(root) else f"(projet absent de l'index : {root})")
+        return 0
+    # défaut : liste
+    roots = list(load_projects())
+    if not roots:
+        print("Aucun projet inscrit dans l'index global (~/.claude/promptq/projects.json).")
+        print("Astuce : lance `promptq.py projects add` dans un projet, ou laisse un hook l'inscrire.")
+        return 0
+    cur = os.path.realpath(project_dir())
+    print("Projets suivis (• = projet courant ; ⚠ = plus de file) :")
+    for root in sorted(roots):
+        rp = os.path.realpath(root)
+        live = os.path.isfile(sessions_file(rp))
+        n_sess = len(load_sessions(rp)) if live else 0
+        n_q = sum(len(list_files(s, rp)) for s in load_sessions(rp)) if live else 0
+        mark = "•" if rp == cur else " "
+        warn = "" if live else "  ⚠ pas de file"
+        print(f" {mark} {project_name(rp)}  ({n_sess} session(s), {n_q} en file){warn}")
+        print(f"      {rp}")
+    return 0
+
+
+def cmd_serve(args):
+    import urllib.parse
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    html_path = os.path.join(here, "promptq-ui.html")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass  # silencieux
+
+        def _send(self, body, ctype, code=200):
+            if isinstance(body, str):
+                body = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, obj, code=200):
+            self._send(json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8", code)
+
+        def _body(self):
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            return json.loads(self.rfile.read(n) or b"{}") if n else {}
+
+        def _project(self, data_or_qs):
+            """Résout + valide la racine de projet d'une requête.
+
+            On n'accepte QUE des projets déjà connus de l'index global : le serveur
+            ne doit jamais pouvoir écrire dans un chemin arbitraire fourni par le client.
+            """
+            raw = data_or_qs.get("project")
+            if isinstance(raw, list):
+                raw = raw[0] if raw else ""
+            raw = raw or ""
+            root = os.path.realpath(os.path.expanduser(raw)) if raw else ""
+            if not root or root not in {os.path.realpath(r) for r in known_project_roots()}:
+                raise ValueError("projet inconnu ou non précisé")
+            return root
+
+        def do_GET(self):
+            u = urllib.parse.urlparse(self.path)
+            if u.path in ("/", "/index.html"):
+                try:
+                    with open(html_path, "rb") as f:
+                        self._send(f.read(), "text/html; charset=utf-8")
+                except FileNotFoundError:
+                    self._json({"error": "promptq-ui.html introuvable"}, 500)
+            elif u.path == "/api/sessions":
+                self._json({"sessions": global_sessions_payload()})
+            elif u.path in ("/api/queue", "/api/history"):
+                qs = urllib.parse.parse_qs(u.query)
+                sid = (qs.get("session") or [""])[0]
+                try:
+                    root = self._project(qs)
+                except ValueError as e:
+                    self._json({"error": str(e)}, 400)
+                    return
+                if not sid:
+                    self._json({"error": "session manquante"}, 400)
+                elif u.path == "/api/history":
+                    self._json({"items": history_items(sid, root)})
+                else:
+                    self._json({"items": queue_items(sid, root)})
+            else:
+                self._json({"error": "not found"}, 404)
+
+        def do_POST(self):
+            path = urllib.parse.urlparse(self.path).path
+            try:
+                data = self._body()
+            except Exception:
+                self._json({"error": "JSON invalide"}, 400)
+                return
+            sid = data.get("session", "")
+            try:
+                # Inscription d'un projet : point d'entrée de l'index, donc traité AVANT
+                # la validation _project() (le projet n'est pas encore connu).
+                if path == "/api/project-add":
+                    raw = (data.get("path") or "").strip()
+                    if not raw:
+                        self._json({"error": "chemin manquant"}, 400)
+                        return
+                    proot = os.path.realpath(os.path.expanduser(raw))
+                    if not os.path.isdir(proot):
+                        self._json({"error": f"dossier introuvable : {proot}"}, 400)
+                        return
+                    touch_project(proot)
+                    has_sessions = os.path.isfile(sessions_file(proot))
+                    note = ("Projet ajouté." if has_sessions else
+                            "Projet ajouté — aucune session pour l'instant ; il apparaîtra "
+                            "dès qu'une session Claude Code y soumet un prompt.")
+                    self._json({"ok": True, "project": proot, "has_sessions": has_sessions,
+                                "note": note, "sessions": global_sessions_payload()})
+                    return
+
+                root = self._project(data)
+                if not sid:
+                    self._json({"error": "session manquante"}, 400)
+                    return
+                if path == "/api/add":
+                    text = (data.get("text") or "").strip()
+                    if not text:
+                        self._json({"error": "texte manquant"}, 400)
+                        return
+                    enqueue(sid, text, root)
+                    self._json({"ok": True, "items": queue_items(sid, root)})
+                elif path == "/api/rm":
+                    remove_item(sid, data["id"], root)
+                    self._json({"ok": True, "items": queue_items(sid, root)})
+                elif path == "/api/edit":
+                    text = (data.get("text") or "").strip()
+                    if not text:
+                        self._json({"error": "texte vide"}, 400)
+                        return
+                    edit_item(sid, data["id"], text, root)
+                    self._json({"ok": True, "items": queue_items(sid, root)})
+                elif path == "/api/clear":
+                    for p in list_files(sid, root):
+                        os.remove(p)
+                    self._json({"ok": True, "items": []})
+                elif path == "/api/reorder":
+                    reorder(sid, data.get("order") or [], root)
+                    self._json({"ok": True, "items": queue_items(sid, root)})
+                elif path == "/api/label":
+                    d = load_sessions(root)
+                    rec = d.get(sid, {})
+                    rec["last_seen"] = time.time()
+                    name = (data.get("name") or "").strip()
+                    if name:
+                        rec["label"] = name
+                    else:
+                        rec.pop("label", None)
+                    d[sid] = rec
+                    save_sessions(d, root)
+                    self._json({"ok": True, "sessions": global_sessions_payload()})
+                elif path == "/api/session-delete":
+                    delete_session(sid, root)
+                    self._json({"ok": True, "sessions": global_sessions_payload()})
+                else:
+                    self._json({"error": "not found"}, 404)
+            except FileNotFoundError:
+                self._json({"error": "élément introuvable (file modifiée entre-temps ?)"}, 404)
+            except ValueError as e:
+                self._json({"error": str(e)}, 400)
+
+    touch_project(project_dir())  # bootstrap : le projet courant apparaît tout de suite
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    url = f"http://{args.host}:{args.port}/"
+    roots = known_project_roots()
+    print(f"🌐 promptq UI : {url}   (Ctrl-C pour arrêter)", flush=True)
+    summary = (f"   {len(roots)} projet(s) suivi(s) : " + ", ".join(project_name(r) for r in roots)) if roots else "   (aucun projet encore inscrit)"
+    print(summary, flush=True)
+    if not args.no_browser:
+        try:
+            import webbrowser
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n👋 promptq UI arrêtée.")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="promptq", description="File d'attente de prompts par session Claude Code.")
+    # Parent partagé : -s accepté APRÈS la sous-commande (forme naturelle « add -s audio »).
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("-s", "--session", help="label ou id de session (préfixe ok) ; défaut = l'unique session active")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    a = sub.add_parser("add", parents=[common], help="ajoute un prompt en file (arg ou stdin)")
+    a.add_argument("text", nargs="*", help="le prompt (sinon lu sur stdin)")
+    a.set_defaults(func=cmd_add)
+
+    sub.add_parser("list", parents=[common], help="liste les prompts en attente").set_defaults(func=cmd_list)
+
+    r = sub.add_parser("rm", parents=[common], help="retire le Nième prompt (1-based)")
+    r.add_argument("index", type=int)
+    r.set_defaults(func=cmd_rm)
+
+    sub.add_parser("clear", parents=[common], help="vide la file").set_defaults(func=cmd_clear)
+    sub.add_parser("sessions", help="liste les sessions connues").set_defaults(func=cmd_sessions)
+
+    ro = sub.add_parser("reorder", parents=[common], help="réordonne la file (permutation des indices 1..N)")
+    ro.add_argument("order", type=int, nargs="+", help="nouvel ordre, ex. : reorder 3 1 2")
+    ro.set_defaults(func=cmd_reorder)
+
+    pj = sub.add_parser("projects", help="liste / inscrit / retire les projets suivis (cross-projet)")
+    pj.add_argument("action", nargs="?", choices=["list", "add", "rm"], default="list",
+                    help="list (défaut) · add [chemin] · rm [chemin] — chemin par défaut = projet courant")
+    pj.add_argument("path", nargs="?", help="chemin du projet (défaut : dossier courant)")
+    pj.set_defaults(func=cmd_projects)
+
+    sv = sub.add_parser("serve", help="lance l'interface web de gestion de la file")
+    sv.add_argument("--host", default="127.0.0.1", help="adresse d'écoute (défaut 127.0.0.1)")
+    sv.add_argument("--port", type=int, default=8777, help="port (défaut 8777)")
+    sv.add_argument("--no-browser", action="store_true", help="ne pas ouvrir le navigateur automatiquement")
+    sv.set_defaults(func=cmd_serve)
+
+    lb = sub.add_parser("label", parents=[common], help="nomme une session (name vide = retire le label)")
+    lb.add_argument("name", nargs="?", default="", help="le nom (ex. audio) ; vide pour retirer")
+    lb.set_defaults(func=cmd_label)
+
+    args = p.parse_args()
+    sys.exit(args.func(args))
+
+
+if __name__ == "__main__":
+    main()

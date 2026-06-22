@@ -1,0 +1,610 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>promptq — gestion de la file</title>
+<style>
+  :root {
+    --bg: #14161c; --panel: #1c2029; --panel2: #232834; --line: #2e3543;
+    --txt: #e6e9ef; --dim: #9aa3b2; --accent: #ffb347; --accent2: #6fb3ff;
+    --danger: #ff6b6b; --ok: #5ad19a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font: 14px/1.5 system-ui, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--txt); padding: 24px;
+  }
+  .wrap { max-width: 940px; margin: 0 auto; }
+  header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 18px; }
+  h1 { font-size: 20px; margin: 0; letter-spacing: .5px; }
+  h1 .q { color: var(--accent); }
+  .muted { color: var(--dim); }
+  .spacer { flex: 1; }
+  button { font: inherit; cursor: pointer; }
+
+  .iconbtn {
+    background: transparent; border: 1px solid transparent; border-radius: 6px;
+    padding: 2px 7px; color: var(--dim); transition: background .12s, color .12s; line-height: 1.4;
+  }
+  .iconbtn:hover { background: var(--panel2); color: var(--txt); }
+  .iconbtn:disabled { opacity: .22; cursor: default; background: transparent; color: var(--dim); }
+  .iconbtn.danger:hover { color: var(--danger); }
+  .iconbtn.addbtn { color: var(--accent); border-color: var(--line); }
+  .iconbtn.clearbtn { font-size: 12px; }
+
+  /* ---- Arborescence ---- */
+  .tree { display: flex; flex-direction: column; gap: 2px; }
+  .node { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 8px; }
+  .node:hover { background: var(--panel2); }
+  .caret { width: 12px; text-align: center; color: var(--dim); cursor: pointer; user-select: none; flex: 0 0 auto; }
+
+  .proj-head { background: var(--panel); border: 1px solid var(--line); margin-top: 6px; }
+  .proj-head:hover { background: var(--panel); }
+  .proj-name { font-weight: 600; cursor: pointer; }
+  .path { font-size: 12px; }
+
+  .children { margin-left: 13px; padding-left: 12px; border-left: 1px solid var(--line); }
+
+  .sess-head .label { cursor: pointer; }
+  .sess-head .label.muted { font-style: italic; }
+  .age { font-size: 12px; }
+  .badge {
+    font-size: 11px; font-weight: 700; color: var(--accent); background: var(--panel2);
+    border: 1px solid var(--line); border-radius: 11px; padding: 1px 9px; flex: 0 0 auto;
+  }
+  .badge.zero { color: var(--dim); font-weight: 400; }
+  .rename-input {
+    font: inherit; color: var(--txt); background: var(--panel2);
+    border: 1px solid var(--accent2); border-radius: 6px; padding: 3px 8px; min-width: 200px;
+  }
+
+  .empty-q { font-size: 12px; padding: 6px 10px; }
+  .prompt-row { display: flex; align-items: flex-start; gap: 8px; padding: 6px 10px; border-radius: 8px; }
+  .prompt-row:hover { background: var(--panel2); }
+  .num {
+    min-width: 20px; height: 20px; margin-top: 1px; border-radius: 50%; background: var(--panel2);
+    color: var(--accent); font-size: 11px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center; flex: 0 0 auto;
+  }
+  .prompt-body { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; }
+  .prompt-body .more { color: var(--dim); font-size: 12px; }
+  .acts { display: flex; gap: 2px; flex: 0 0 auto; }
+  textarea {
+    font: inherit; color: var(--txt); background: var(--panel2);
+    border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; width: 100%; resize: vertical;
+  }
+  .edit-area { min-height: 80px; }
+  .addrow { display: flex; align-items: flex-start; gap: 6px; padding: 8px 10px 10px; }
+  .add-area { min-height: 38px; }
+
+  .cat-head .cat-label { cursor: pointer; }
+  .cat-head:hover { background: var(--panel2); }
+  .hist-row .hist-age { font-size: 11px; min-width: 78px; flex: 0 0 auto; margin-top: 2px; }
+  .hist-row .prompt-body { color: var(--dim); }
+
+  .empty { color: var(--dim); text-align: center; padding: 36px; border: 1px dashed var(--line); border-radius: 10px; }
+  .legend { color: var(--dim); font-size: 12px; margin: 2px 2px 12px; }
+
+  /* ---- Modale de confirmation (remplace les confirm() natifs) ---- */
+  .overlay {
+    position: fixed; inset: 0; background: rgba(8, 10, 14, .62);
+    display: flex; align-items: center; justify-content: center; z-index: 20;
+    animation: ovin .12s ease-out;
+  }
+  .overlay[hidden] { display: none; }
+  @keyframes ovin { from { opacity: 0; } to { opacity: 1; } }
+  .modal {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    padding: 20px 22px; width: min(460px, calc(100% - 48px));
+    box-shadow: 0 24px 70px rgba(0, 0, 0, .55);
+  }
+  .modal h2 { margin: 0 0 12px; font-size: 16px; }
+  #m-input { width: 100%; margin: 4px 0 2px; }
+  .modal p { margin: 0 0 8px; white-space: pre-line; }
+  .modal p.muted { font-size: 12px; }
+  .modal-acts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+  .btn {
+    font: inherit; padding: 8px 16px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--panel2); color: var(--txt); cursor: pointer; transition: filter .12s;
+  }
+  .btn:hover { filter: brightness(1.18); }
+  .btn:focus-visible { outline: 2px solid var(--accent2); outline-offset: 1px; }
+  .btn.ghost { background: transparent; }
+  .btn.danger { background: var(--danger); border-color: var(--danger); color: #2a0c0c; font-weight: 600; }
+
+  #toast {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    background: var(--panel2); border: 1px solid var(--line); border-radius: 8px;
+    padding: 10px 16px; opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 9;
+  }
+  #toast.show { opacity: 1; }
+  #toast.err { border-color: var(--danger); color: #ffd2d2; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>prompt<span class="q">q</span></h1>
+    <span class="muted">arborescence projets · sessions · file</span>
+    <span class="spacer"></span>
+    <button class="iconbtn" id="addproj" title="Ajouter un projet à suivre">＋ projet</button>
+    <button class="iconbtn" id="refresh" title="Rafraîchir">↻</button>
+  </header>
+  <div class="legend">▸ déplie projet · session · 📥 file / 🕓 historique — ✎ renomme/édite · ↑ ↓ réordonne · ＋ ajoute · ↥ remet en file · 🗑 supprime</div>
+  <div id="tree" class="tree"></div>
+</div>
+
+<div id="overlay" class="overlay" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="m-title">
+    <h2 id="m-title"></h2>
+    <p id="m-msg"></p>
+    <input id="m-input" class="rename-input" type="text" hidden>
+    <p id="m-note" class="muted" hidden></p>
+    <div class="modal-acts">
+      <button id="m-cancel" class="btn ghost" type="button">Annuler</button>
+      <button id="m-ok" class="btn" type="button">OK</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const state = {
+  sessions: [],
+  queues: new Map(),    // sKey -> [{id,text}]            (file : prompts non soumis)
+  history: new Map(),   // sKey -> [{id,text,ts,age}]     (historique : prompts soumis)
+  expProj: new Set(),
+  expSess: new Set(),
+  expFile: new Set(),   // sKey : feuille « file » dépliée
+  expHist: new Set(),   // sKey : feuille « historique » dépliée
+  editing: null,        // sKey + "\n" + promptId
+  renaming: null,       // sKey
+  drafts: new Map(),    // sKey -> texte de la zone d'ajout
+  booted: false,
+};
+
+const sKey = s => s.project + "\n" + s.id;
+function findSession(key) {
+  const [proj, id] = key.split("\n");
+  return state.sessions.find(x => x.project === proj && x.id === id);
+}
+const qurl = s => `/api/queue?session=${encodeURIComponent(s.id)}&project=${encodeURIComponent(s.project)}`;
+const hurl = s => `/api/history?session=${encodeURIComponent(s.id)}&project=${encodeURIComponent(s.project)}`;
+function post(s, extra) {
+  return { method: "POST", headers: { "Content-Type": "application/json" },
+           body: JSON.stringify(Object.assign({ session: s.id, project: s.project }, extra)) };
+}
+function tog(set, k) { set.has(k) ? set.delete(k) : set.add(k); }
+
+function toast(msg, isErr) {
+  const t = $("#toast"); t.textContent = msg;
+  t.className = "show" + (isErr ? " err" : "");
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.className = "", 2400);
+}
+
+// Confirmation interfacée (remplace confirm()) — renvoie une Promise<boolean>.
+function confirmDialog({ title, message, note, okLabel = "OK", danger = false }) {
+  return new Promise(resolve => {
+    const ov = $("#overlay"), ok = $("#m-ok"), cancel = $("#m-cancel");
+    $("#m-title").textContent = title || "";
+    $("#m-msg").textContent = message || "";
+    $("#m-input").hidden = true;
+    const noteEl = $("#m-note");
+    noteEl.textContent = note || ""; noteEl.hidden = !note;
+    ok.textContent = okLabel;
+    ok.className = "btn" + (danger ? " danger" : "");
+    ov.hidden = false;
+    const close = val => {
+      ov.hidden = true;
+      ok.onclick = cancel.onclick = ov.onclick = null;
+      document.removeEventListener("keydown", onKey, true);
+      resolve(val);
+    };
+    const onKey = e => {
+      if (e.key === "Escape") { e.preventDefault(); close(false); }
+      else if (e.key === "Enter") { e.preventDefault(); close(true); }
+    };
+    ok.onclick = () => close(true);
+    cancel.onclick = () => close(false);
+    ov.onclick = e => { if (e.target === ov) close(false); };   // clic hors modale = annuler
+    document.addEventListener("keydown", onKey, true);
+    (danger ? cancel : ok).focus();   // sur action destructrice, focus par défaut = Annuler
+  });
+}
+
+// Saisie interfacée (remplace prompt()) — renvoie une Promise<string|null>.
+function promptDialog({ title, message, placeholder = "", value = "", okLabel = "OK" }) {
+  return new Promise(resolve => {
+    const ov = $("#overlay"), ok = $("#m-ok"), cancel = $("#m-cancel"), inp = $("#m-input");
+    $("#m-title").textContent = title || "";
+    $("#m-msg").textContent = message || "";
+    $("#m-note").hidden = true;
+    inp.hidden = false; inp.value = value; inp.placeholder = placeholder;
+    ok.textContent = okLabel; ok.className = "btn";
+    ov.hidden = false;
+    const close = val => {
+      ov.hidden = true; inp.hidden = true;
+      ok.onclick = cancel.onclick = ov.onclick = inp.onkeydown = null;
+      document.removeEventListener("keydown", onKey, true);
+      resolve(val);
+    };
+    const onKey = e => { if (e.key === "Escape") { e.preventDefault(); close(null); } };
+    inp.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); close(inp.value); } };
+    ok.onclick = () => close(inp.value);
+    cancel.onclick = () => close(null);
+    ov.onclick = e => { if (e.target === ov) close(null); };
+    document.addEventListener("keydown", onKey, true);
+    inp.focus(); inp.select();
+  });
+}
+
+async function doAddProject() {
+  const path = await promptDialog({
+    title: "Ajouter un projet",
+    message: "Chemin absolu du dossier du projet à suivre :",
+    placeholder: "/home/sulli/mon-projet",
+    okLabel: "Ajouter",
+  });
+  if (path == null || !path.trim()) return;
+  try {
+    const res = await api("/api/project-add", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: path.trim() }),
+    });
+    state.sessions = res.sessions;
+    if (res.project) state.expProj.add(res.project);
+    render();
+    toast(res.note || "Projet ajouté.");
+  } catch (e) { toast(e.message, true); }
+}
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  let data = {}; try { data = await res.json(); } catch (e) {}
+  if (!res.ok || data.error) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+function iconBtn(txt, title, onclick) {
+  const b = el("button", "iconbtn", txt); b.type = "button"; b.title = title;
+  b.onclick = e => { e.stopPropagation(); onclick(); };
+  return b;
+}
+function escapeHtml(s) {
+  return (s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+function firstLines(text, max) {
+  const lines = text.replace(/\s+$/, "").split("\n");
+  const extra = lines.length - max;
+  return { shown: lines.slice(0, max).join("\n"), extra: extra > 0 ? extra : 0 };
+}
+
+// ---- Chargement ----
+async function reloadSessions() { state.sessions = (await api("/api/sessions")).sessions; }
+async function reloadExpandedQueues() {
+  for (const key of [...state.expFile]) {
+    const s = findSession(key);
+    if (!s) { state.expFile.delete(key); continue; }
+    try { state.queues.set(key, (await api(qurl(s))).items); } catch (e) {}
+  }
+  for (const key of [...state.expHist]) {
+    const s = findSession(key);
+    if (!s) { state.expHist.delete(key); continue; }
+    try { state.history.set(key, (await api(hurl(s))).items); } catch (e) {}
+  }
+}
+async function refreshAll() {
+  try { await reloadSessions(); await reloadExpandedQueues();
+    if (!state.booted) { state.sessions.forEach(s => state.expProj.add(s.project)); state.booted = true; }
+    render();
+  } catch (e) { toast(e.message, true); }
+}
+
+// ---- Rendu de l'arbre ----
+function render() {
+  const root = $("#tree"); root.innerHTML = "";
+  if (!state.sessions.length) {
+    root.appendChild(el("div", "empty",
+      "Aucune session connue. Lance une session Claude Code (ou « promptq projects add » dans un projet)."));
+    return;
+  }
+  const order = [], by = new Map();
+  for (const s of state.sessions) {
+    if (!by.has(s.project)) { by.set(s.project, []); order.push(s.project); }
+    by.get(s.project).push(s);
+  }
+  for (const proj of order) root.appendChild(renderProject(proj, by.get(proj)));
+
+  if (state.renaming) { const i = root.querySelector(".rename-input"); if (i) { i.focus(); i.select(); } }
+  else if (state.editing) { const t = root.querySelector(".edit-area"); if (t) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); } }
+}
+
+function renderProject(proj, sessions) {
+  const wrap = el("div", "proj");
+  const open = state.expProj.has(proj);
+  const toggle = () => { tog(state.expProj, proj); render(); };
+  const head = el("div", "node proj-head");
+  head.appendChild(caret(open, toggle));
+  const nm = el("span", "proj-name", "📁 " + (sessions[0] ? sessions[0].project_name : proj));
+  nm.onclick = toggle;
+  head.appendChild(nm);
+  head.appendChild(el("span", "path muted", proj));
+  head.appendChild(el("span", "spacer"));
+  head.appendChild(el("span", "badge zero", sessions.length + " session" + (sessions.length > 1 ? "s" : "")));
+  wrap.appendChild(head);
+  if (open) {
+    const kids = el("div", "children");
+    for (const s of sessions) kids.appendChild(renderSession(s));
+    wrap.appendChild(kids);
+  }
+  return wrap;
+}
+
+function caret(open, onclick) {
+  const c = el("span", "caret", open ? "▾" : "▸");
+  c.onclick = e => { e.stopPropagation(); onclick(); };
+  return c;
+}
+
+function renderSession(s) {
+  const key = sKey(s);
+  const open = state.expSess.has(key);
+  const wrap = el("div", "sess");
+  const head = el("div", "node sess-head");
+  head.appendChild(caret(open, () => toggleSession(s)));
+
+  if (state.renaming === key) {
+    const inp = el("input", "rename-input"); inp.type = "text"; inp.value = s.label || "";
+    inp.placeholder = "nom (vide = retirer le label)";
+    inp.onclick = e => e.stopPropagation();
+    inp.onkeydown = e => {
+      if (e.key === "Enter") { e.preventDefault(); commitRename(s, inp.value); }
+      else if (e.key === "Escape") { state.renaming = null; render(); }
+    };
+    inp.onblur = () => { if (state.renaming === key) commitRename(s, inp.value); };
+    head.appendChild(inp);
+  } else {
+    const lbl = el("span", "label" + (s.label ? "" : " muted"), s.label ? `« ${s.label} »` : s.short);
+    lbl.title = s.last_prompt ? `dernier prompt : « ${s.last_prompt} »` : s.id;
+    lbl.onclick = () => toggleSession(s);
+    head.appendChild(lbl);
+    head.appendChild(iconBtn("✎", "Renommer la session", () => { state.renaming = key; render(); }));
+  }
+  head.appendChild(el("span", "age muted", "· " + s.age));
+  head.appendChild(el("span", "spacer"));
+  head.appendChild(el("span", "badge" + (s.count ? "" : " zero"), String(s.count)));
+  const del = iconBtn("🗑", "Supprimer la session", () => doDeleteSession(s)); del.classList.add("danger");
+  head.appendChild(del);
+  wrap.appendChild(head);
+
+  if (open) {
+    const kids = el("div", "children");
+    kids.appendChild(renderCategory(s, "file"));
+    kids.appendChild(renderCategory(s, "hist"));
+    wrap.appendChild(kids);
+  }
+  return wrap;
+}
+
+// Feuille « file » (prompts non soumis) ou « historique » (prompts soumis).
+function renderCategory(s, kind) {
+  const key = sKey(s);
+  const isFile = kind === "file";
+  const open = (isFile ? state.expFile : state.expHist).has(key);
+  // file : compte connu (s.count). historique : lu à la demande → « … » tant que pas chargé.
+  const known = isFile || state.history.has(key);
+  const count = isFile ? s.count : (state.history.get(key) || []).length;
+  const badgeTxt = known ? String(count) : "…";
+  const wrap = el("div", "cat");
+  const head = el("div", "node cat-head");
+  head.appendChild(caret(open, () => toggleCategory(s, kind)));
+  const lbl = el("span", "cat-label", (isFile ? "📥 file" : "🕓 historique"));
+  lbl.onclick = () => toggleCategory(s, kind);
+  head.appendChild(lbl);
+  head.appendChild(el("span", "spacer"));
+  head.appendChild(el("span", "badge" + (known && count ? "" : " zero"), badgeTxt));
+  wrap.appendChild(head);
+
+  if (open) {
+    const kids = el("div", "children");
+    if (isFile) {
+      const items = state.queues.get(key) || [];
+      if (!items.length) kids.appendChild(el("div", "empty-q muted", "(file vide)"));
+      items.forEach((it, i) => kids.appendChild(renderPrompt(s, items, i)));
+      kids.appendChild(renderAddRow(s, items.length));
+    } else {
+      const items = state.history.get(key) || [];
+      if (!items.length) kids.appendChild(el("div", "empty-q muted", "(aucun prompt soumis pour l'instant)"));
+      items.forEach(it => kids.appendChild(renderHistItem(s, it)));
+    }
+    wrap.appendChild(kids);
+  }
+  return wrap;
+}
+
+function renderHistItem(s, it) {
+  const row = el("div", "prompt-row hist-row");
+  row.appendChild(el("span", "hist-age muted", "il y a " + (it.age || "?")));
+  const body = el("div", "prompt-body");
+  const { shown, extra } = firstLines(it.text, 3);
+  body.textContent = shown;
+  if (extra) body.appendChild(el("span", "more", `  (+${extra} ligne${extra > 1 ? "s" : ""})`));
+  row.appendChild(body);
+  const acts = el("div", "acts");
+  acts.appendChild(iconBtn("↥", "Remettre en file", () => doRequeue(s, it.text)));
+  row.appendChild(acts);
+  return row;
+}
+
+function renderPrompt(s, items, i) {
+  const it = items[i], key = sKey(s), ekey = key + "\n" + it.id;
+  const row = el("div", "prompt-row");
+  row.appendChild(el("span", "num", String(i + 1)));
+
+  if (state.editing === ekey) {
+    const ta = el("textarea", "edit-area"); ta.value = it.text;
+    ta.onkeydown = e => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); commitEdit(s, it.id, ta.value); }
+      else if (e.key === "Escape") { state.editing = null; render(); }
+    };
+    row.appendChild(ta);
+    const acts = el("div", "acts");
+    acts.appendChild(iconBtn("✔", "Enregistrer", () => commitEdit(s, it.id, ta.value)));
+    acts.appendChild(iconBtn("✕", "Annuler", () => { state.editing = null; render(); }));
+    row.appendChild(acts);
+  } else {
+    const body = el("div", "prompt-body");
+    const { shown, extra } = firstLines(it.text, 3);
+    body.textContent = shown;
+    if (extra) body.appendChild(el("span", "more", `  (+${extra} ligne${extra > 1 ? "s" : ""})`));
+    row.appendChild(body);
+    const acts = el("div", "acts");
+    const up = iconBtn("↑", "Monter", () => moveItem(s, i, -1)); up.disabled = (i === 0);
+    const dn = iconBtn("↓", "Descendre", () => moveItem(s, i, 1)); dn.disabled = (i === items.length - 1);
+    const pen = iconBtn("✎", "Éditer le prompt", () => { state.editing = ekey; render(); });
+    const tr = iconBtn("🗑", "Retirer le prompt", () => doRemove(s, it.id)); tr.classList.add("danger");
+    acts.append(up, dn, pen, tr);
+    row.appendChild(acts);
+  }
+  return row;
+}
+
+function renderAddRow(s, count) {
+  const key = sKey(s);
+  const row = el("div", "addrow");
+  const ta = el("textarea", "add-area"); ta.placeholder = "ajouter un prompt en fin de file… (Ctrl/⌘+Entrée)";
+  ta.value = state.drafts.get(key) || "";
+  ta.oninput = () => state.drafts.set(key, ta.value);
+  ta.onkeydown = e => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); doAdd(s, ta.value); } };
+  row.appendChild(ta);
+  row.appendChild(iconBtn("＋", "Ajouter (Ctrl/⌘+Entrée)", () => doAdd(s, ta.value)));
+  if (count) { const c = iconBtn("Vider", "Vider la file", () => doClear(s)); c.classList.add("danger", "clearbtn"); row.appendChild(c); }
+  return row;
+}
+
+// ---- Actions ----
+function toggleSession(s) { tog(state.expSess, sKey(s)); render(); }
+
+async function toggleCategory(s, kind) {
+  const key = sKey(s);
+  const isFile = kind === "file";
+  const set = isFile ? state.expFile : state.expHist;
+  if (set.has(key)) { set.delete(key); render(); return; }
+  set.add(key);
+  try {
+    if (isFile) state.queues.set(key, (await api(qurl(s))).items);
+    else state.history.set(key, (await api(hurl(s))).items);
+  } catch (e) { toast(e.message, true); }
+  render();
+}
+
+async function reloadQueue(s) { try { state.queues.set(sKey(s), (await api(qurl(s))).items); } catch (e) {} }
+
+async function doRequeue(s, text) {
+  try {
+    state.expSess.add(sKey(s)); state.expFile.add(sKey(s));
+    state.queues.set(sKey(s), (await api("/api/add", post(s, { text }))).items);
+    await reloadSessions(); render(); toast("Remis en file.");
+  } catch (e) { toast(e.message, true); }
+}
+
+async function commitRename(s, name) {
+  state.renaming = null;
+  try { state.sessions = (await api("/api/label", post(s, { name: name.trim() }))).sessions; render(); toast("Session renommée."); }
+  catch (e) { toast(e.message, true); render(); }
+}
+
+async function doDeleteSession(s) {
+  const label = s.label ? `« ${s.label} »` : s.short;
+  const items = state.queues.get(sKey(s));
+  const n = items ? items.length : s.count;
+  const ok = await confirmDialog({
+    title: "Supprimer la session",
+    message: `Supprimer la session ${label} de « ${s.project_name} »`
+      + (n ? ` ainsi que ses ${n} prompt(s) en file ?` : " ?"),
+    note: "N'arrête pas la session Claude Code elle-même ; elle réapparaîtra si elle resoumet un prompt.",
+    okLabel: "Supprimer", danger: true,
+  });
+  if (!ok) return;
+  try {
+    state.sessions = (await api("/api/session-delete", post(s, {}))).sessions;
+    const k = sKey(s);
+    state.expSess.delete(k); state.expFile.delete(k); state.expHist.delete(k);
+    state.queues.delete(k); state.history.delete(k);
+    render(); toast("Session supprimée.");
+  } catch (e) { toast(e.message, true); }
+}
+
+async function moveItem(s, i, dir) {
+  const key = sKey(s), items = state.queues.get(key);
+  if (!items) return;
+  const j = i + dir; if (j < 0 || j >= items.length) return;
+  const order = items.map(x => x.id);
+  [order[i], order[j]] = [order[j], order[i]];
+  try { state.queues.set(key, (await api("/api/reorder", post(s, { order }))).items); render(); }
+  catch (e) { toast(e.message, true); await reloadQueue(s); render(); }
+}
+
+async function doRemove(s, id) {
+  try {
+    state.queues.set(sKey(s), (await api("/api/rm", post(s, { id }))).items);
+    await reloadSessions(); render(); toast("Prompt retiré.");
+  } catch (e) { toast(e.message, true); await reloadQueue(s); render(); }
+}
+
+async function commitEdit(s, id, text) {
+  if (!text.trim()) { toast("Texte vide.", true); return; }
+  try {
+    state.queues.set(sKey(s), (await api("/api/edit", post(s, { id, text }))).items);
+    state.editing = null; render(); toast("Prompt modifié.");
+  } catch (e) { toast(e.message, true); }
+}
+
+async function doAdd(s, text) {
+  if (!text.trim()) { toast("Rien à ajouter.", true); return; }
+  try {
+    state.expSess.add(sKey(s)); state.expFile.add(sKey(s));
+    state.queues.set(sKey(s), (await api("/api/add", post(s, { text: text.trim() }))).items);
+    state.drafts.delete(sKey(s));
+    await reloadSessions(); render(); toast("Ajouté en fin de file.");
+  } catch (e) { toast(e.message, true); }
+}
+
+async function doClear(s) {
+  const items = state.queues.get(sKey(s)) || [];
+  if (!items.length) return;
+  const label = s.label ? `« ${s.label} »` : s.short;
+  const ok = await confirmDialog({
+    title: "Vider la file",
+    message: `Retirer les ${items.length} prompt${items.length > 1 ? "s" : ""} en file de ${label} ?`,
+    okLabel: "Vider", danger: true,
+  });
+  if (!ok) return;
+  try { await api("/api/clear", post(s, {})); state.queues.set(sKey(s), []); await reloadSessions(); render(); toast("File vidée."); }
+  catch (e) { toast(e.message, true); }
+}
+
+// ---- Câblage ----
+$("#refresh").addEventListener("click", refreshAll);
+$("#addproj").addEventListener("click", doAddProject);
+
+// Rafraîchissement léger : jamais pendant une édition / un renommage / une saisie.
+setInterval(() => {
+  if (state.editing || state.renaming) return;
+  if (!$("#overlay").hidden) return;   // modale ouverte → pas de refresh
+  const ae = document.activeElement;
+  if (ae && (ae.tagName === "TEXTAREA" || ae.tagName === "INPUT")) return;
+  refreshAll();
+}, 4000);
+
+refreshAll();
+</script>
+</body>
+</html>
