@@ -33,14 +33,19 @@ try:
 except Exception:
     pass
 
-proj = os.environ.get("CLAUDE_PROJECT_DIR", ".")
+# `promptq.py` vit à côté du hook (dossier parent du dossier hooks/) : même règle
+# que le sys.path ci-dessus. On passe ce chemin ABSOLU à l'agent plutôt qu'un
+# chemin en dur, pour que la commande de nommage cible le bon projet (le
+# project_dir() de CE promptq.py = ce projet) quelle que soit la valeur de
+# CLAUDE_PROJECT_DIR dans le shell de l'outil Bash.
+pq = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "promptq.py")
 ctx = (
     "🏷️ NOMMAGE DE SESSION (file d'attente promptq). "
     f"Identifiant de cette session : {sid}. "
     "Tout premier réflexe, AVANT de traiter quoi que ce soit d'autre : demande à l'utilisateur, "
     "en une courte question, « Comment veux-tu nommer cette session ? » (ce nom servira à lui "
     "router des prompts en file d'attente plus tard). Dès qu'il répond par un nom, exécute "
-    f"discrètement : python3 ~/PromptQ/promptq.py label <NOM> -s {sid}  "
+    f"discrètement : python3 {pq} label <NOM> -s {sid}  "
     "(remplace <NOM> par sa réponse, sans espaces de préférence). Confirme le nom en une ligne, "
     "puis enchaîne normalement sur sa demande. S'il ne veut pas nommer la session, n'insiste pas."
 )

@@ -101,6 +101,18 @@
   }
   .modal h2 { margin: 0 0 12px; font-size: 16px; }
   #m-input { width: 100%; margin: 4px 0 2px; }
+  .browse-modal { width: min(580px, calc(100% - 48px)); }
+  .browse-path {
+    font-size: 12px; word-break: break-all; color: var(--accent2);
+    background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; margin: 8px 0 6px;
+  }
+  .browse-list { max-height: 320px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; }
+  .browse-row { display: flex; align-items: center; gap: 9px; padding: 7px 10px; cursor: pointer; }
+  .browse-row:hover { background: var(--panel2); }
+  .browse-row .ic { width: 16px; flex: 0 0 auto; text-align: center; }
+  .browse-row .nm { flex: 1; min-width: 0; word-break: break-all; }
+  .browse-row .tag { font-size: 11px; color: var(--accent2); flex: 0 0 auto; }
+  .browse-empty { color: var(--dim); font-size: 12px; padding: 12px; text-align: center; }
   .modal p { margin: 0 0 8px; white-space: pre-line; }
   .modal p.muted { font-size: 12px; }
   .modal-acts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
@@ -131,7 +143,7 @@
     <button class="iconbtn" id="addproj" title="Ajouter un projet à suivre">＋ projet</button>
     <button class="iconbtn" id="refresh" title="Rafraîchir">↻</button>
   </header>
-  <div class="legend">▸ déplie projet · session · 📥 file / 🕓 historique — ✎ renomme/édite · ↑ ↓ réordonne · ＋ ajoute · ↥ remet en file · 🗑 supprime</div>
+  <div class="legend">▸ déplie projet · session · 📥 file / 🕓 historique — ✎ renomme/édite · ↑ ↓ réordonne · ＋ ajoute · 🗑 supprime</div>
   <div id="tree" class="tree"></div>
 </div>
 
@@ -148,12 +160,26 @@
   </div>
 </div>
 
+<div id="browse-overlay" class="overlay" hidden>
+  <div class="modal browse-modal" role="dialog" aria-modal="true">
+    <h2>Ajouter un projet</h2>
+    <p class="muted">Navigue jusqu'au dossier du projet, puis « Ajouter ce dossier ».</p>
+    <p id="browse-path" class="browse-path"></p>
+    <div id="browse-list" class="browse-list"></div>
+    <div class="modal-acts">
+      <button id="browse-cancel" class="btn ghost" type="button">Annuler</button>
+      <button id="browse-ok" class="btn" type="button">Ajouter ce dossier</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast"></div>
 
 <script>
 const $ = s => document.querySelector(s);
 const state = {
   sessions: [],
+  projects: [],         // [{project, project_name}] — tous les projets connus, file ou pas
   queues: new Map(),    // sKey -> [{id,text}]            (file : prompts non soumis)
   history: new Map(),   // sKey -> [{id,text,ts,age}]     (historique : prompts soumis)
   expProj: new Set(),
@@ -215,8 +241,71 @@ function confirmDialog({ title, message, note, okLabel = "OK", danger = false })
   });
 }
 
-// Saisie interfacée (remplace prompt()) — renvoie une Promise<string|null>.
-function promptDialog({ title, message, placeholder = "", value = "", okLabel = "OK" }) {
+// Explorateur de dossiers (côté serveur) — renvoie le chemin choisi, ou null.
+function browseDialog() {
+  return new Promise(resolve => {
+    const ov = $("#browse-overlay"), ok = $("#browse-ok"), cancel = $("#browse-cancel");
+    const listEl = $("#browse-list"), pathEl = $("#browse-path");
+    let cur = null;
+    ov.hidden = false;
+    const close = val => {
+      ov.hidden = true;
+      ok.onclick = cancel.onclick = ov.onclick = null;
+      document.removeEventListener("keydown", onKey, true);
+      resolve(val);
+    };
+    const onKey = e => { if (e.key === "Escape") { e.preventDefault(); close(null); } };
+    async function go(p) {
+      let data;
+      try { data = await api("/api/browse" + (p ? "?path=" + encodeURIComponent(p) : "")); }
+      catch (e) { toast(e.message, true); return; }
+      cur = data.path;
+      pathEl.textContent = cur;
+      listEl.innerHTML = "";
+      if (data.parent) {
+        const up = el("div", "browse-row");
+        up.appendChild(el("span", "ic", "⬆"));
+        up.appendChild(el("span", "nm muted", ".. (dossier parent)"));
+        up.onclick = () => go(data.parent);
+        listEl.appendChild(up);
+      }
+      if (!data.dirs.length && !data.parent) listEl.appendChild(el("div", "browse-empty", "(aucun sous-dossier)"));
+      else if (!data.dirs.length) listEl.appendChild(el("div", "browse-empty", "(aucun sous-dossier ici)"));
+      for (const d of data.dirs) {
+        const row = el("div", "browse-row");
+        row.appendChild(el("span", "ic", "📁"));
+        row.appendChild(el("span", "nm", d.name));
+        if (d.claude) row.appendChild(el("span", "tag", "projet Claude"));
+        row.onclick = () => go(d.path);
+        listEl.appendChild(row);
+      }
+    }
+    ok.onclick = () => close(cur);
+    cancel.onclick = () => close(null);
+    ov.onclick = e => { if (e.target === ov) close(null); };
+    document.addEventListener("keydown", onKey, true);
+    go(null);   // démarre au dossier personnel (~)
+  });
+}
+
+async function doAddProject() {
+  const path = await browseDialog();
+  if (!path) return;
+  try {
+    const res = await api("/api/project-add", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path }),
+    });
+    state.sessions = res.sessions;
+    if (res.projects) state.projects = res.projects;
+    if (res.project) state.expProj.add(res.project);
+    render();
+    toast(res.note || "Projet ajouté.");
+  } catch (e) { toast(e.message, true); }
+}
+
+// Saisie interfacée (texte) — renvoie une Promise<string|null> (null = annulé).
+function inputDialog({ title, message, placeholder = "", value = "", okLabel = "OK" }) {
   return new Promise(resolve => {
     const ov = $("#overlay"), ok = $("#m-ok"), cancel = $("#m-cancel"), inp = $("#m-input");
     $("#m-title").textContent = title || "";
@@ -241,23 +330,24 @@ function promptDialog({ title, message, placeholder = "", value = "", okLabel = 
   });
 }
 
-async function doAddProject() {
-  const path = await promptDialog({
-    title: "Ajouter un projet",
-    message: "Chemin absolu du dossier du projet à suivre :",
-    placeholder: "/home/sulli/mon-projet",
-    okLabel: "Ajouter",
+async function doNewSession(proj, projName) {
+  const label = await inputDialog({
+    title: "Nouvelle session Claude",
+    message: `Ouvre une session Claude Code dans « ${projName} » (un terminal va s'ouvrir).\nNom de la session (optionnel) :`,
+    placeholder: "ex. gameplay, audio…",
+    okLabel: "Créer & lancer",
   });
-  if (path == null || !path.trim()) return;
+  if (label == null) return;   // annulé (chaîne vide = sans label, accepté)
   try {
-    const res = await api("/api/project-add", {
+    const res = await api("/api/session-new", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: path.trim() }),
+      body: JSON.stringify({ project: proj, label: label.trim() }),
     });
     state.sessions = res.sessions;
-    if (res.project) state.expProj.add(res.project);
+    if (res.projects) state.projects = res.projects;
+    state.expProj.add(proj);
     render();
-    toast(res.note || "Projet ajouté.");
+    toast("Session créée — terminal lancé.");
   } catch (e) { toast(e.message, true); }
 }
 async function api(path, opts) {
@@ -287,7 +377,11 @@ function firstLines(text, max) {
 }
 
 // ---- Chargement ----
-async function reloadSessions() { state.sessions = (await api("/api/sessions")).sessions; }
+async function reloadSessions() {
+  const r = await api("/api/sessions");
+  state.sessions = r.sessions;
+  state.projects = r.projects || [];
+}
 async function reloadExpandedQueues() {
   for (const key of [...state.expFile]) {
     const s = findSession(key);
@@ -310,38 +404,49 @@ async function refreshAll() {
 // ---- Rendu de l'arbre ----
 function render() {
   const root = $("#tree"); root.innerHTML = "";
-  if (!state.sessions.length) {
+  if (!state.sessions.length && !state.projects.length) {
     root.appendChild(el("div", "empty",
-      "Aucune session connue. Lance une session Claude Code (ou « promptq projects add » dans un projet)."));
+      "Aucun projet connu. Ajoute un projet, ou lance une session Claude Code (ou « promptq projects add »)."));
     return;
   }
-  const order = [], by = new Map();
+  const order = [], by = new Map(), names = new Map();
   for (const s of state.sessions) {
     if (!by.has(s.project)) { by.set(s.project, []); order.push(s.project); }
     by.get(s.project).push(s);
+    names.set(s.project, s.project_name);
   }
-  for (const proj of order) root.appendChild(renderProject(proj, by.get(proj)));
+  // Projets connus sans session : affichés (vides) après les projets actifs.
+  for (const p of state.projects) {
+    if (!by.has(p.project)) { by.set(p.project, []); order.push(p.project); }
+    if (!names.has(p.project)) names.set(p.project, p.project_name);
+  }
+  for (const proj of order) root.appendChild(renderProject(proj, by.get(proj), names.get(proj)));
 
   if (state.renaming) { const i = root.querySelector(".rename-input"); if (i) { i.focus(); i.select(); } }
   else if (state.editing) { const t = root.querySelector(".edit-area"); if (t) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); } }
 }
 
-function renderProject(proj, sessions) {
+function renderProject(proj, sessions, projName) {
+  projName = projName || (sessions[0] ? sessions[0].project_name : proj);
   const wrap = el("div", "proj");
   const open = state.expProj.has(proj);
   const toggle = () => { tog(state.expProj, proj); render(); };
   const head = el("div", "node proj-head");
   head.appendChild(caret(open, toggle));
-  const nm = el("span", "proj-name", "📁 " + (sessions[0] ? sessions[0].project_name : proj));
+  const nm = el("span", "proj-name", "📁 " + projName);
   nm.onclick = toggle;
   head.appendChild(nm);
   head.appendChild(el("span", "path muted", proj));
   head.appendChild(el("span", "spacer"));
   head.appendChild(el("span", "badge zero", sessions.length + " session" + (sessions.length > 1 ? "s" : "")));
+  head.appendChild(iconBtn("＋ session", "Créer et lancer une session Claude dans ce projet",
+                           () => doNewSession(proj, projName)));
+  head.appendChild(iconBtn("✕", "Retirer ce projet du suivi", () => doRemoveProject(proj, projName)));
   wrap.appendChild(head);
   if (open) {
     const kids = el("div", "children");
-    for (const s of sessions) kids.appendChild(renderSession(s));
+    if (sessions.length) for (const s of sessions) kids.appendChild(renderSession(s));
+    else kids.appendChild(el("div", "empty", "Aucune session — clique « ＋ session » pour en lancer une."));
     wrap.appendChild(kids);
   }
   return wrap;
@@ -430,6 +535,7 @@ function renderCategory(s, kind) {
 }
 
 function renderHistItem(s, it) {
+  // Historique = lecture seule : âge + texte, aucune action.
   const row = el("div", "prompt-row hist-row");
   row.appendChild(el("span", "hist-age muted", "il y a " + (it.age || "?")));
   const body = el("div", "prompt-body");
@@ -437,9 +543,6 @@ function renderHistItem(s, it) {
   body.textContent = shown;
   if (extra) body.appendChild(el("span", "more", `  (+${extra} ligne${extra > 1 ? "s" : ""})`));
   row.appendChild(body);
-  const acts = el("div", "acts");
-  acts.appendChild(iconBtn("↥", "Remettre en file", () => doRequeue(s, it.text)));
-  row.appendChild(acts);
   return row;
 }
 
@@ -507,18 +610,30 @@ async function toggleCategory(s, kind) {
 
 async function reloadQueue(s) { try { state.queues.set(sKey(s), (await api(qurl(s))).items); } catch (e) {} }
 
-async function doRequeue(s, text) {
-  try {
-    state.expSess.add(sKey(s)); state.expFile.add(sKey(s));
-    state.queues.set(sKey(s), (await api("/api/add", post(s, { text }))).items);
-    await reloadSessions(); render(); toast("Remis en file.");
-  } catch (e) { toast(e.message, true); }
-}
-
 async function commitRename(s, name) {
   state.renaming = null;
   try { state.sessions = (await api("/api/label", post(s, { name: name.trim() }))).sessions; render(); toast("Session renommée."); }
   catch (e) { toast(e.message, true); render(); }
+}
+
+async function doRemoveProject(proj, projName) {
+  const ok = await confirmDialog({
+    title: "Retirer le projet",
+    message: `Retirer « ${projName} » du suivi promptq ?`,
+    note: "N'efface rien sur disque (les files restent) ; le projet réapparaît s'il resoumet un prompt.",
+    okLabel: "Retirer", danger: true,
+  });
+  if (!ok) return;
+  try {
+    const res = await api("/api/project-remove", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project: proj }),
+    });
+    state.sessions = res.sessions;
+    state.projects = res.projects || [];
+    state.expProj.delete(proj);
+    render(); toast("Projet retiré du suivi.");
+  } catch (e) { toast(e.message, true); }
 }
 
 async function doDeleteSession(s) {
@@ -598,7 +713,7 @@ $("#addproj").addEventListener("click", doAddProject);
 // Rafraîchissement léger : jamais pendant une édition / un renommage / une saisie.
 setInterval(() => {
   if (state.editing || state.renaming) return;
-  if (!$("#overlay").hidden) return;   // modale ouverte → pas de refresh
+  if (!$("#overlay").hidden || !$("#browse-overlay").hidden) return;   // modale ouverte → pas de refresh
   const ae = document.activeElement;
   if (ae && (ae.tagName === "TEXTAREA" || ae.tagName === "INPUT")) return;
   refreshAll();

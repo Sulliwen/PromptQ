@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Lanceur court pour promptq — version versionnée du dépôt.
+#
+# Installation : crée un lien sur ton PATH, ex.
+#   ln -s "$(pwd)/bin/promptq" ~/.local/bin/promptq
+# Le chemin du dépôt est résolu relativement à ce script (suit les symlinks),
+# donc aucun chemin en dur : déplace/clone le dépôt où tu veux.
+#
+# Usage :
+#   promptq            -> serveur web + navigateur, au premier plan (Ctrl-C pour arrêter)
+#   promptq up         -> serveur en arrière-plan (détaché), rend la main aussitôt
+#   promptq down       -> arrête le serveur détaché
+#   promptq add ...    -> passe la sous-commande à la CLI promptq.py
+#   promptq list, etc. -> idem
+set -euo pipefail
+
+# Résout le dossier réel de ce script même si appelé via un symlink.
+src="${BASH_SOURCE[0]}"
+while [ -h "$src" ]; do
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="$dir/$src"
+done
+REPO="$(cd -P "$(dirname "$src")/.." && pwd)"
+PROMPTQ_PY="$REPO/promptq.py"
+LOG="${PROMPTQ_LOG:-$HOME/.claude/promptq/serve.log}"
+
+case "${1:-}" in
+    up)
+        shift
+        if pgrep -f "$PROMPTQ_PY serve" >/dev/null 2>&1; then
+            echo "⚠️  promptq tourne déjà — http://127.0.0.1:8777/"
+            exit 0
+        fi
+        mkdir -p "$(dirname "$LOG")"
+        setsid python3 "$PROMPTQ_PY" serve "$@" >>"$LOG" 2>&1 < /dev/null &
+        disown || true
+        echo "🌐 promptq démarré en arrière-plan : http://127.0.0.1:8777/"
+        echo "   logs : $LOG   ·   arrêt : promptq down"
+        ;;
+    down)
+        if pkill -f "$PROMPTQ_PY serve"; then
+            echo "👋 promptq arrêté."
+        else
+            echo "ℹ️  aucun promptq en cours."
+        fi
+        ;;
+    "")
+        exec python3 "$PROMPTQ_PY" serve
+        ;;
+    *)
+        exec python3 "$PROMPTQ_PY" "$@"
+        ;;
+esac

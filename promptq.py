@@ -49,11 +49,20 @@ import argparse
 # Emplacements
 # --------------------------------------------------------------------------- #
 def project_dir():
-    """Racine du projet : $CLAUDE_PROJECT_DIR (dans les hooks) sinon parent de tools/."""
+    """Racine du projet courant, par ordre de priorité :
+    1. $CLAUDE_PROJECT_DIR — posé par Claude Code quand un hook tourne (autoritaire).
+    2. Copie installée `<projet>/.claude/promptq.py` : la racine est le parent de
+       `.claude/` (cas « installé », sans dépendre de l'env).
+    3. Sinon (dépôt source, où promptq.py est à la racine, ou appel CLI générique) :
+       le répertoire courant — signal naturel quand un humain/agent lance la commande.
+    """
     env = os.environ.get("CLAUDE_PROJECT_DIR")
     if env:
         return os.path.realpath(env)
-    return os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    here = os.path.dirname(os.path.abspath(__file__))
+    if os.path.basename(here) == ".claude":
+        return os.path.realpath(os.path.join(here, ".."))
+    return os.path.realpath(os.getcwd())
 
 
 def queue_root(root=None):
@@ -119,9 +128,101 @@ def forget_project(root):
     return False
 
 
+# --------------------------------------------------------------------------- #
+# Installation des hooks promptq dans un projet
+# --------------------------------------------------------------------------- #
+# Dossier source des hooks canoniques, livrés à côté de ce `promptq.py`.
+HOOKS_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hooks")
+
+# (événement Claude Code, script du hook, champs supplémentaires de l'entrée).
+HOOK_SPECS = [
+    ("UserPromptSubmit", "queue-register.py", {}),
+    ("Stop", "queue-flush.py", {}),
+    ("SessionStart", "session-name-prompt.py",
+     {"statusMessage": "Nommage de session (file promptq)"}),
+]
+
+
+def _hook_already_declared(entries, script):
+    """Vrai si un hook référençant `script` (quel que soit son chemin) est déjà
+    déclaré — évite les doublons même si le projet pointe vers un autre dossier."""
+    for entry in entries or []:
+        for h in entry.get("hooks", []):
+            if script in (h.get("command") or ""):
+                return True
+    return False
+
+
+def install_project_hooks(root):
+    """Installe les hooks promptq dans un projet, de façon idempotente.
+
+    Copie les scripts canoniques dans `<root>/.claude/hooks/` (rafraîchis à
+    chaque fois) et les déclare dans `<root>/.claude/settings.json` SANS écraser
+    la config existante ni dupliquer un hook déjà présent. Renvoie la liste des
+    événements nouvellement déclarés (vide si tout était déjà en place)."""
+    import shutil as _shutil
+    root = os.path.realpath(root)
+    dest_hooks = os.path.join(root, ".claude", "hooks")
+    os.makedirs(dest_hooks, exist_ok=True)
+
+    for _evt, script, _extra in HOOK_SPECS:
+        src = os.path.join(HOOKS_SRC, script)
+        if os.path.isfile(src):
+            dst = os.path.join(dest_hooks, script)
+            _shutil.copy2(src, dst)
+            os.chmod(dst, 0o755)
+
+    # Les hooks localisent `promptq` relativement à eux-mêmes (dossier parent du
+    # dossier hooks/). Hors du repo source, ce module n'existe pas → on dépose une
+    # copie de `promptq.py` dans `<root>/.claude/` pour qu'`import promptq` ET le
+    # `project_dir()` (fallback = parent du dossier `.claude/`) résolvent au bon
+    # projet, sans dépendre de CLAUDE_PROJECT_DIR. Inutile (et indésirable) dans le repo
+    # source, qui a déjà son propre promptq.py à la racine.
+    src_self = os.path.abspath(__file__)
+    if os.path.dirname(src_self) != root:
+        _shutil.copy2(src_self, os.path.join(root, ".claude", "promptq.py"))
+
+    settings_path = os.path.join(root, ".claude", "settings.json")
+    try:
+        with open(settings_path) as f:
+            settings = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        settings = {}
+    hooks = settings.setdefault("hooks", {})
+
+    added = []
+    for evt, script, extra in HOOK_SPECS:
+        entries = hooks.setdefault(evt, [])
+        if _hook_already_declared(entries, script):
+            continue
+        cmd = {"type": "command",
+               "command": 'python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/%s"' % script,
+               "timeout": 10}
+        cmd.update(extra)
+        entries.append({"hooks": [cmd]})
+        added.append(evt)
+
+    if added:
+        tmp = settings_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(settings, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, settings_path)
+    return added
+
+
 def known_project_roots():
     """Projets connus de l'index global qui ont effectivement une file."""
     return [r for r in load_projects() if os.path.isfile(sessions_file(r))]
+
+
+def indexed_project_roots():
+    """Tous les projets inscrits à l'index global, file ou pas.
+
+    Sur-ensemble de known_project_roots() : inclut les projets fraîchement
+    ajoutés qui n'ont pas encore de session (donc pas de sessions.json).
+    """
+    return list(load_projects())
 
 
 def project_name(root):
@@ -438,6 +539,146 @@ def global_sessions_payload():
     return out
 
 
+def projects_payload():
+    """Tous les projets connus de l'index, même ceux sans session.
+
+    Permet à l'UI d'afficher un groupe (et son bouton « ＋ session ») dès
+    l'inscription, avant qu'une session n'ait soumis le moindre prompt.
+    """
+    return [{"project": r, "project_name": project_name(r)}
+            for r in indexed_project_roots()]
+
+
+def browse_dir(path):
+    """Liste les sous-dossiers d'un répertoire local (pour l'explorateur de l'UI).
+
+    Lecture seule. `path` vide → dossier personnel (~). Les dossiers cachés (.) sont
+    masqués ; chaque entrée indique si elle ressemble à un projet Claude (`.claude/`).
+    """
+    base = os.path.realpath(os.path.expanduser(path)) if path else os.path.expanduser("~")
+    if not os.path.isdir(base):
+        base = os.path.expanduser("~")
+    dirs = []
+    try:
+        names = sorted(os.listdir(base), key=str.lower)
+    except OSError:
+        names = []
+    for name in names:
+        if name.startswith("."):
+            continue
+        full = os.path.join(base, name)
+        try:
+            if os.path.isdir(full):
+                dirs.append({"name": name, "path": full,
+                             "claude": os.path.isdir(os.path.join(full, ".claude"))})
+        except OSError:
+            continue
+    parent = os.path.dirname(base)
+    return {"path": base, "parent": (parent if parent != base else None), "dirs": dirs}
+
+
+def _open_browser(url):
+    """Ouvre `url` dans le navigateur, en privilégiant Chrome côté Windows sous WSL.
+
+    Sous WSL, `webbrowser.open` vise le navigateur Linux (souvent absent) ; on
+    passe donc par `cmd.exe start chrome`, qui ouvre Chrome dans la session
+    Windows. Repli silencieux sur `webbrowser` si cmd.exe est introuvable.
+    Override possible via $PROMPTQ_BROWSER (gabarit contenant {url}).
+    """
+    import shlex as _shlex
+    import shutil as _shutil
+    import subprocess as _sp
+    override = os.environ.get("PROMPTQ_BROWSER")
+    if override:
+        _sp.Popen(_shlex.split(override.replace("{url}", url)))
+        return
+    if _shutil.which("cmd.exe"):                       # WSL → Chrome côté Windows
+        # `start` veut un titre vide en 1er argument quand l'URL est entre quotes.
+        _sp.Popen(["cmd.exe", "/c", "start", "", "chrome", url],
+                  stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+        return
+    import webbrowser
+    webbrowser.open(url)
+
+
+# --------------------------------------------------------------------------- #
+# Création d'une nouvelle session Claude Code (option A : terminal interactif)
+# --------------------------------------------------------------------------- #
+def _terminal_cmd(script):
+    """Commande pour ouvrir un terminal qui exécute `script`.
+
+    Override possible via $PROMPTQ_TERMINAL (gabarit contenant {script}).
+    Détecte sinon, dans l'ordre : Windows Terminal (WSL), puis terminaux Linux.
+    """
+    import shlex as _shlex
+    import shutil as _shutil
+    override = os.environ.get("PROMPTQ_TERMINAL")
+    if override:
+        return _shlex.split(override.replace("{script}", script))
+    if _shutil.which("wt.exe"):                       # WSL → Windows Terminal
+        return ["wt.exe", "wsl.exe", "-e", "bash", script]
+    if _shutil.which("x-terminal-emulator"):          # Linux (WSLg/X)
+        return ["x-terminal-emulator", "-e", "bash", script]
+    if _shutil.which("gnome-terminal"):
+        return ["gnome-terminal", "--", "bash", script]
+    if _shutil.which("konsole"):
+        return ["konsole", "-e", "bash", script]
+    if _shutil.which("xterm"):
+        return ["xterm", "-e", "bash", script]
+    raise ValueError("aucun terminal détecté (wt.exe / x-terminal-emulator / gnome-terminal / "
+                     "konsole / xterm) — définis $PROMPTQ_TERMINAL (gabarit avec {script})")
+
+
+def build_launch(root, label=""):
+    """Prépare une nouvelle session : id, pré-inscription, script, commande terminal.
+
+    Ne lance PAS le terminal (cf. launch_session) — sépare la logique testable du spawn.
+    """
+    import shlex as _shlex
+    import shutil as _shutil
+    import uuid as _uuid
+    claude = _shutil.which("claude")
+    if not claude:
+        raise ValueError("binaire `claude` introuvable dans le PATH du serveur")
+    sid = str(_uuid.uuid4())
+    # Pré-inscription : la session apparaît tout de suite dans l'UI, déjà nommée
+    # (le hook SessionStart ne redemandera donc pas son nom au lancement).
+    d = load_sessions(root)
+    rec = {"cwd": root, "last_seen": time.time()}
+    if label:
+        rec["label"] = label
+    d[sid] = rec
+    save_sessions(d, root)
+    script = os.path.join(global_root(), "launchers", f"launch-{sid}.sh")
+    try:
+        os.makedirs(os.path.dirname(script), exist_ok=True)
+        with open(script, "w") as f:
+            f.write("#!/bin/bash\n"
+                    f"cd {_shlex.quote(root)} || exit 1\n"
+                    f"exec {_shlex.quote(claude)} --session-id {sid}\n")
+        os.chmod(script, 0o755)
+        cmd = _terminal_cmd(script)
+    except Exception:
+        d = load_sessions(root)          # rollback de la pré-inscription
+        d.pop(sid, None)
+        save_sessions(d, root)
+        try:
+            os.remove(script)
+        except OSError:
+            pass
+        raise
+    return sid, cmd, script
+
+
+def launch_session(root, label=""):
+    """Crée et LANCE une nouvelle session Claude interactive dans un terminal."""
+    import subprocess as _sp
+    sid, cmd, _script = build_launch(root, label)
+    _sp.Popen(cmd, cwd=root, stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+              stderr=_sp.DEVNULL, start_new_session=True)
+    return sid, cmd
+
+
 # --------------------------------------------------------------------------- #
 # Résolution de session pour le CLI
 # --------------------------------------------------------------------------- #
@@ -701,7 +942,7 @@ def cmd_serve(args):
                 raw = raw[0] if raw else ""
             raw = raw or ""
             root = os.path.realpath(os.path.expanduser(raw)) if raw else ""
-            if not root or root not in {os.path.realpath(r) for r in known_project_roots()}:
+            if not root or root not in {os.path.realpath(r) for r in indexed_project_roots()}:
                 raise ValueError("projet inconnu ou non précisé")
             return root
 
@@ -714,7 +955,8 @@ def cmd_serve(args):
                 except FileNotFoundError:
                     self._json({"error": "promptq-ui.html introuvable"}, 500)
             elif u.path == "/api/sessions":
-                self._json({"sessions": global_sessions_payload()})
+                self._json({"sessions": global_sessions_payload(),
+                            "projects": projects_payload()})
             elif u.path in ("/api/queue", "/api/history"):
                 qs = urllib.parse.parse_qs(u.query)
                 sid = (qs.get("session") or [""])[0]
@@ -729,6 +971,8 @@ def cmd_serve(args):
                     self._json({"items": history_items(sid, root)})
                 else:
                     self._json({"items": queue_items(sid, root)})
+            elif u.path == "/api/browse":
+                self._json(browse_dir((urllib.parse.parse_qs(u.query).get("path") or [""])[0]))
             else:
                 self._json({"error": "not found"}, 404)
 
@@ -753,12 +997,42 @@ def cmd_serve(args):
                         self._json({"error": f"dossier introuvable : {proot}"}, 400)
                         return
                     touch_project(proot)
+                    try:
+                        install_project_hooks(proot)  # auto-branche les hooks promptq
+                        hooks_ok = True
+                    except Exception:
+                        hooks_ok = False
                     has_sessions = os.path.isfile(sessions_file(proot))
-                    note = ("Projet ajouté." if has_sessions else
-                            "Projet ajouté — aucune session pour l'instant ; il apparaîtra "
-                            "dès qu'une session Claude Code y soumet un prompt.")
+                    if has_sessions:
+                        note = "Projet ajouté."
+                    elif hooks_ok:
+                        note = ("Projet ajouté — hooks installés. Lance une session Claude Code "
+                                "dans ce projet (ou « ＋ session ») pour qu'elle apparaisse ici.")
+                    else:
+                        note = ("Projet ajouté — hooks NON installés (dossier hooks/ introuvable). "
+                                "Utilise « ＋ session » pour y lancer une session Claude Code.")
                     self._json({"ok": True, "project": proot, "has_sessions": has_sessions,
-                                "note": note, "sessions": global_sessions_payload()})
+                                "note": note, "sessions": global_sessions_payload(),
+                                "projects": projects_payload()})
+                    return
+
+                if path == "/api/project-remove":
+                    # Retire un projet de l'index global (les fichiers de file restent
+                    # sur disque ; il réapparaît s'il resoumet un prompt).
+                    proot = self._project(data)
+                    forget_project(proot)
+                    self._json({"ok": True, "project": proot,
+                                "sessions": global_sessions_payload(),
+                                "projects": projects_payload()})
+                    return
+
+                if path == "/api/session-new":
+                    # Crée + lance une session Claude interactive dans le projet (connu).
+                    sroot = self._project(data)
+                    sid_new, cmd = launch_session(sroot, (data.get("label") or "").strip())
+                    self._json({"ok": True, "session": sid_new, "cmd": " ".join(cmd),
+                                "sessions": global_sessions_payload(),
+                                "projects": projects_payload()})
                     return
 
                 root = self._project(data)
@@ -820,8 +1094,7 @@ def cmd_serve(args):
     print(summary, flush=True)
     if not args.no_browser:
         try:
-            import webbrowser
-            webbrowser.open(url)
+            _open_browser(url)
         except Exception:
             pass
     try:
