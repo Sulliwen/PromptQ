@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 *.tmp
+
+# État runtime de la file (par machine) — jamais versionné
+.claude/queue/

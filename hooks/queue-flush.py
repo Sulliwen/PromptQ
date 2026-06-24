@@ -16,6 +16,7 @@ try:
 
     data = json.load(sys.stdin)
     sid = data.get("session_id", "unknown")
+    promptq.clear_waiting(sid)  # la session a fini sa réponse → plus en attente
     text = promptq.pop(sid)
     if not text:
         sys.exit(0)  # file vide → arrêt normal

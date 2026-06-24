@@ -279,6 +279,7 @@ def register(session_id, cwd, prompt):
     rec["last_seen"] = time.time()
     if prompt:
         rec["last_prompt"] = prompt.strip().replace("\n", " ")[:120]
+    rec.pop("waiting", None)  # un nouveau prompt = l'utilisateur a répondu → plus en attente
     d[session_id] = rec
     save_sessions(d)
     touch_project(project_dir())  # auto-inscription dans l'index global
@@ -298,6 +299,31 @@ def set_label(session_id, label, cwd=None):
     d[session_id] = rec
     save_sessions(d)
     touch_project(project_dir())  # auto-inscription dans l'index global
+
+
+def set_waiting(session_id, message="", cwd=None):
+    """Marque une session comme en attente d'une réponse utilisateur (hook Notification).
+
+    Tant que la session attend (demande de permission, question interactive…), le hook
+    Stop ne se déclenche pas → la file ne se dépile pas. Ce drapeau permet à l'UI d'alerter.
+    """
+    d = load_sessions()
+    rec = d.get(session_id, {})
+    if cwd:
+        rec.setdefault("cwd", cwd)
+    rec["last_seen"] = time.time()  # une session qui attend est bien vivante
+    rec["waiting"] = {"since": time.time(), "message": (message or "").strip()[:200]}
+    d[session_id] = rec
+    save_sessions(d)
+
+
+def clear_waiting(session_id):
+    """Retire le drapeau d'attente (la session a repris / l'utilisateur a répondu)."""
+    d = load_sessions()
+    rec = d.get(session_id)
+    if rec and rec.pop("waiting", None) is not None:
+        d[session_id] = rec
+        save_sessions(d)
 
 
 def delete_session(session_id, root=None):
@@ -516,6 +542,7 @@ def sessions_payload(root=None):
             "cwd": rec.get("cwd", ""),
             "age": age(ls),
             "last_seen": ls,
+            "waiting": rec.get("waiting") or None,  # {since, message} si en attente d'une réponse
             "count": len(list_files(sid, root)),
             # history_count est volontairement absent : il se lit dans le transcript
             # (potentiellement gros) et serait trop coûteux à chaque /api/sessions.
@@ -904,6 +931,124 @@ def cmd_projects(args):
     return 0
 
 
+# --------------------------------------------------------------------------- #
+# Usage Claude (consommation de l'abonnement)
+# --------------------------------------------------------------------------- #
+# Claude Code expose la même donnée que sa commande `/usage` via un endpoint OAuth.
+# On réutilise le jeton stocké par Claude Code (`~/.claude/.credentials.json`) pour
+# l'interroger : pourcentage consommé sur la fenêtre 5 h, sur la semaine, par modèle,
+# avec les dates de reset. Tout est best-effort — jamais bloquant si hors-ligne ou
+# jeton expiré (l'UI affiche alors « indisponible »).
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+USAGE_CACHE_TTL = 60  # s — évite de marteler l'API à chaque rafraîchissement de l'UI
+_usage_cache = {"at": 0.0, "data": None}
+
+
+def claude_credentials_file():
+    return os.path.join(os.path.expanduser("~"), ".claude", ".credentials.json")
+
+
+def claude_oauth_token():
+    """Jeton d'accès OAuth posé par Claude Code, ou None si absent."""
+    try:
+        with open(claude_credentials_file()) as f:
+            oauth = (json.load(f) or {}).get("claudeAiOauth") or {}
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+    return oauth.get("accessToken"), oauth.get("expiresAt"), oauth.get("subscriptionType")
+
+
+def fetch_usage(force=False):
+    """Renvoie la consommation de l'abonnement Claude.
+
+    Forme : {"ok": True, "subscription": "max", "five_hour": {...}, "seven_day": {...},
+             "limits": [...], "fetched_at": <epoch>} ou {"ok": False, "error": "…"}.
+    Résultat mis en cache USAGE_CACHE_TTL secondes (l'UI rafraîchit souvent).
+    """
+    import urllib.request
+    import urllib.error
+
+    now = time.time()
+    if not force and _usage_cache["data"] and now - _usage_cache["at"] < USAGE_CACHE_TTL:
+        return _usage_cache["data"]
+
+    creds = claude_oauth_token()
+    if not creds or not creds[0]:
+        return {"ok": False, "error": "Aucun jeton Claude trouvé (~/.claude/.credentials.json)."}
+    token, expires_at, subscription = creds
+
+    req = urllib.request.Request(
+        USAGE_URL,
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+            "anthropic-beta": "oauth-2025-04-20",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            raw = json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            msg = "Jeton Claude expiré ou refusé — relance une session Claude Code pour le rafraîchir."
+        else:
+            msg = "API usage Claude : HTTP %s." % e.code
+        return {"ok": False, "error": msg}
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return {"ok": False, "error": "Impossible de joindre l'API Claude (hors-ligne ?)."}
+    except (ValueError, json.JSONDecodeError):
+        return {"ok": False, "error": "Réponse usage Claude illisible."}
+
+    data = {
+        "ok": True,
+        "subscription": subscription,
+        "five_hour": raw.get("five_hour"),
+        "seven_day": raw.get("seven_day"),
+        "seven_day_opus": raw.get("seven_day_opus"),
+        "seven_day_sonnet": raw.get("seven_day_sonnet"),
+        "limits": raw.get("limits") or [],
+        "fetched_at": now,
+    }
+    _usage_cache.update(at=now, data=data)
+    return data
+
+
+def cmd_usage(args):
+    """Affiche la consommation de l'abonnement Claude en CLI."""
+    u = fetch_usage(force=True)
+    if not u.get("ok"):
+        print("Usage indisponible :", u.get("error", "erreur inconnue"))
+        return 1
+    if u.get("subscription"):
+        print("Plan : %s" % u["subscription"])
+    rows = [
+        ("Session · 5 h", u.get("five_hour")),
+        ("Semaine · tous modèles", u.get("seven_day")),
+        ("Semaine · Opus", u.get("seven_day_opus")),
+        ("Semaine · Sonnet", u.get("seven_day_sonnet")),
+    ]
+    for label, obj in rows:
+        if not obj or obj.get("utilization") is None:
+            continue
+        pct = round(obj["utilization"])
+        bar = "█" * (pct // 5) + "·" * (20 - pct // 5)
+        reset = obj.get("resets_at")
+        when = ""
+        if reset:
+            try:
+                from datetime import datetime, timezone
+                left = datetime.fromisoformat(reset) - datetime.now(timezone.utc)
+                secs = int(left.total_seconds())
+                if secs > 0:
+                    h, m = divmod(secs // 60, 60)
+                    d, h = divmod(h, 24)
+                    when = "  ↻ dans " + (f"{d} j {h} h" if d else (f"{h} h {m} min" if h else f"{m} min"))
+            except ValueError:
+                pass
+        print(f"  {label:<24} {pct:>3} %  [{bar}]{when}")
+    return 0
+
+
 def cmd_serve(args):
     import urllib.parse
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -971,6 +1116,9 @@ def cmd_serve(args):
                     self._json({"items": history_items(sid, root)})
                 else:
                     self._json({"items": queue_items(sid, root)})
+            elif u.path == "/api/usage":
+                qs = urllib.parse.parse_qs(u.query)
+                self._json(fetch_usage(force=bool(qs.get("force"))))
             elif u.path == "/api/browse":
                 self._json(browse_dir((urllib.parse.parse_qs(u.query).get("path") or [""])[0]))
             else:
@@ -1143,6 +1291,8 @@ def main():
     lb = sub.add_parser("label", parents=[common], help="nomme une session (name vide = retire le label)")
     lb.add_argument("name", nargs="?", default="", help="le nom (ex. audio) ; vide pour retirer")
     lb.set_defaults(func=cmd_label)
+
+    sub.add_parser("usage", help="affiche la consommation de l'abonnement Claude").set_defaults(func=cmd_usage)
 
     args = p.parse_args()
     sys.exit(args.func(args))
