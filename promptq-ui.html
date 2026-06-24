@@ -61,6 +61,10 @@
   }
   @keyframes pq-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .42; } }
   .sess-head.waiting { box-shadow: inset 3px 0 0 var(--accent); }
+  .badge.idle {
+    color: var(--bg); background: var(--ok); border-color: var(--ok);
+  }
+  .sess-head.idle { box-shadow: inset 3px 0 0 var(--ok); }
   .rename-input {
     font: inherit; color: var(--txt); background: var(--panel2);
     border: 1px solid var(--accent2); border-radius: 6px; padding: 3px 8px; min-width: 200px;
@@ -216,6 +220,7 @@ const state = {
   drafts: new Map(),    // sKey -> texte de la zone d'ajout
   booted: false,
   waitingSeen: new Set(),  // sKey des sessions déjà signalées en attente (anti-spam de notifs)
+  idleSeen: new Set(),     // sKey des sessions déjà signalées inactives (anti-spam de notifs)
 };
 
 const sKey = s => s.project + "\n" + s.id;
@@ -436,21 +441,32 @@ function ensureNotifyPermission() {
   }
 }
 function sessLabel(s) { return s.label ? `« ${s.label} »` : s.short; }
-function notifyWaiting(s) {
+function notify(title, body, key) {
   if (!("Notification" in window) || Notification.permission !== "granted") return;
-  const body = (s.waiting && s.waiting.message) || "La session attend ta réponse — la file est gelée.";
   try {
-    const n = new Notification("⏳ promptq · " + sessLabel(s), { body, tag: "pq-" + sKey(s), renotify: true });
+    const n = new Notification(title, { body, tag: "pq-" + key, renotify: true });
     n.onclick = () => { window.focus(); n.close(); };
   } catch (e) {}
 }
+function notifyWaiting(s) {
+  const body = (s.waiting && s.waiting.message) || "La session attend ta réponse — la file est gelée.";
+  notify("⏳ promptq · " + sessLabel(s), body, sKey(s));
+}
+function notifyIdle(s) {
+  notify("✅ promptq · " + sessLabel(s), "Tour terminé, file vide — la session est libre pour un nouveau prompt.", sKey(s));
+}
 function updateWaitingAlerts() {
   const waiting = state.sessions.filter(s => s.waiting);
-  // Notifie chaque session nouvellement passée en attente (une seule fois).
+  // Une session en attente prime sur l'idle : on ne la compte pas deux fois.
+  const idle = state.sessions.filter(s => s.idle && !s.waiting);
+  // Notifie chaque session nouvellement passée en attente / inactive (une seule fois).
   for (const s of waiting) { if (!state.waitingSeen.has(sKey(s))) notifyWaiting(s); }
+  for (const s of idle) { if (!state.idleSeen.has(sKey(s))) notifyIdle(s); }
   state.waitingSeen = new Set(waiting.map(sKey));
-  // Titre d'onglet : pastille + compteur tant qu'au moins une session attend.
-  document.title = waiting.length ? `🔔 (${waiting.length}) ${BASE_TITLE}` : BASE_TITLE;
+  state.idleSeen = new Set(idle.map(sKey));
+  // Titre d'onglet : pastille + compteur tant qu'au moins une session attend ou est libre.
+  const n = waiting.length + idle.length;
+  document.title = n ? `🔔 (${n}) ${BASE_TITLE}` : BASE_TITLE;
 }
 
 // ---- Rendu de l'arbre ----
@@ -514,7 +530,7 @@ function renderSession(s) {
   const key = sKey(s);
   const open = state.expSess.has(key);
   const wrap = el("div", "sess");
-  const head = el("div", "node sess-head" + (s.waiting ? " waiting" : ""));
+  const head = el("div", "node sess-head" + (s.waiting ? " waiting" : (s.idle ? " idle" : "")));
   head.appendChild(caret(open, () => toggleSession(s)));
 
   if (state.renaming === key) {
@@ -539,6 +555,10 @@ function renderSession(s) {
     const w = el("span", "badge waiting", "⏳ attente");
     w.title = (s.waiting.message || "En attente d'une réponse utilisateur") + " — la file est gelée tant que tu n'as pas répondu.";
     head.appendChild(w);
+  } else if (s.idle) {
+    const i = el("span", "badge idle", "✅ libre");
+    i.title = "Tour terminé et file vide — la session est disponible pour un nouveau prompt.";
+    head.appendChild(i);
   }
   head.appendChild(el("span", "spacer"));
   head.appendChild(el("span", "badge" + (s.count ? "" : " zero"), String(s.count)));

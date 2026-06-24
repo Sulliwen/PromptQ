@@ -16,11 +16,14 @@ try:
 
     data = json.load(sys.stdin)
     sid = data.get("session_id", "unknown")
+    cwd = data.get("cwd", os.getcwd())
     promptq.clear_waiting(sid)  # la session a fini sa réponse → plus en attente
     text = promptq.pop(sid)
     if not text:
+        promptq.set_idle(sid, cwd)  # tour fini + file vide → session inactive/disponible
         sys.exit(0)  # file vide → arrêt normal
 
+    promptq.clear_idle(sid)  # un prompt repart en traitement → plus inactive
     remaining = len(promptq.list_files(sid))
     tail = f" (encore {remaining} en file après celle-ci)" if remaining else ""
     reason = (

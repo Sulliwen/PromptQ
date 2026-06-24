@@ -280,6 +280,7 @@ def register(session_id, cwd, prompt):
     if prompt:
         rec["last_prompt"] = prompt.strip().replace("\n", " ")[:120]
     rec.pop("waiting", None)  # un nouveau prompt = l'utilisateur a répondu → plus en attente
+    rec.pop("idle", None)  # la session repart au travail → plus inactive
     d[session_id] = rec
     save_sessions(d)
     touch_project(project_dir())  # auto-inscription dans l'index global
@@ -313,6 +314,7 @@ def set_waiting(session_id, message="", cwd=None):
         rec.setdefault("cwd", cwd)
     rec["last_seen"] = time.time()  # une session qui attend est bien vivante
     rec["waiting"] = {"since": time.time(), "message": (message or "").strip()[:200]}
+    rec.pop("idle", None)  # attente d'une réponse ≠ inactivité : états mutuellement exclusifs
     d[session_id] = rec
     save_sessions(d)
 
@@ -322,6 +324,33 @@ def clear_waiting(session_id):
     d = load_sessions()
     rec = d.get(session_id)
     if rec and rec.pop("waiting", None) is not None:
+        d[session_id] = rec
+        save_sessions(d)
+
+
+def set_idle(session_id, cwd=None):
+    """Marque une session comme inactive : tour terminé (hook Stop) et file vide.
+
+    Contrairement à `waiting` (bloquée sur une réponse), une session idle a fini son
+    travail et n'a plus rien à dépiler — elle est donc disponible pour de nouveaux prompts.
+    L'UI s'en sert pour signaler les sessions libres (badge + notif + titre d'onglet).
+    """
+    d = load_sessions()
+    rec = d.get(session_id, {})
+    if cwd:
+        rec.setdefault("cwd", cwd)
+    rec["last_seen"] = time.time()  # une session qui vient de finir est bien vivante (pas d'élagage)
+    rec["idle"] = {"since": time.time()}
+    rec.pop("waiting", None)  # une session qui s'arrête n'est plus en attente d'une réponse
+    d[session_id] = rec
+    save_sessions(d)
+
+
+def clear_idle(session_id):
+    """Retire le drapeau d'inactivité (la session a repris du travail)."""
+    d = load_sessions()
+    rec = d.get(session_id)
+    if rec and rec.pop("idle", None) is not None:
         d[session_id] = rec
         save_sessions(d)
 
@@ -543,6 +572,7 @@ def sessions_payload(root=None):
             "age": age(ls),
             "last_seen": ls,
             "waiting": rec.get("waiting") or None,  # {since, message} si en attente d'une réponse
+            "idle": rec.get("idle") or None,  # {since} si tour fini + file vide → session disponible
             "count": len(list_files(sid, root)),
             # history_count est volontairement absent : il se lit dans le transcript
             # (potentiellement gros) et serait trop coûteux à chaque /api/sessions.
